@@ -28,6 +28,7 @@ void main() async {
     // String buildNumber = packageInfo.buildNumber;
   });
 
+
   DBProvider provider = await DBProvider.getInstanceAndInit(); // TODO: ChangeNotifierProvider 也会实例化
 
   provider.fetchCates();
@@ -101,7 +102,8 @@ class _MyStatefulWidgetState extends State<MyStatefulWidget> {
   void initState() {
     bodyList_
       ..add(const HomePage())
-      ..add(const StatsPage());
+      ..add(StatsPage());
+      //..add(const SubmitPage());
     super.initState();
   }
 

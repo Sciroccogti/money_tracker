@@ -7,11 +7,11 @@
  */
 
 import 'bill.dart';
+import 'category.dart';
 import 'package:flutter/material.dart';
 import 'package:path/path.dart' as p;
 import 'package:sqflite/sqflite.dart';
 
-import 'category.dart';
 
 List<Category> _defaultCategories_ = [
   Category("数码", "数码-手机"),

@@ -178,8 +178,12 @@ class _BillCardState extends State<_BillCard> {
                       children: [
                         Text(
                             "${range.start.month}月${range.start.day}日 ${chineseWeek[range.start.weekday]}"),
-                        Text("支:${outlaySum.toStringAsFixed(2)}"),
-                        Text("收:${incomeSum.toStringAsFixed(2)}"),
+                        Text(outlaySum > 9999
+                            ? "亏麻了"
+                            : "支:${outlaySum.toStringAsFixed(2)}"),
+                        Text(incomeSum > 9999
+                            ? "赚麻了"
+                            : "收:${incomeSum.toStringAsFixed(2)}"),
                       ],
                     )),
                 ListView.builder(
