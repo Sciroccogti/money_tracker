@@ -26,7 +26,7 @@ class _StatsPageState extends State<StatsPage> {
   ChartType cType = ChartType.line;
   LineChartType lcType = LineChartType.pdf;
   BillType bType = BillType.income;
-  double preAsset = 6.6;
+  List<double> preAsset = [0.0, 0.0];
 
   @override
   Widget build(BuildContext context) {
@@ -36,18 +36,31 @@ class _StatsPageState extends State<StatsPage> {
     } else if (cType == ChartType.pie) {
       titleTxt = bType == BillType.income ? "本周期收入条目占比" : "本周期支出条目占比";
     }
+
+    List<_ChartData> chartWeeklyData =
+        getLineChartSpot(preAsset, testDataIn, testDataOut, lcType);
+
     return Scaffold(
       //child: Text("统计数据 $cnt"),
       appBar: AppBar(
         centerTitle: true,
-        title: Text(titleTxt),
+        title: Text(
+          titleTxt,
+          textAlign: TextAlign.center,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis, // 显示不完，就在后面显示..
+          style: TextStyle(
+            fontSize: 20.0, // 文字大小
+            color: primaryColor, // 文字颜色
+          ),
+        ),
       ),
       body: ListView(
         //mainAxisSize: MainAxisSize.min,
         //mainAxisAlignment: MainAxisAlignment.center, //spaceEvenly
         children: [
           //getWeeklyLineChart(preAsset, testDataIn, testDataOut, lcType),
-          getDefaultLineChartSub(true),
+          getDefaultLineChartSub(chartWeeklyData, true),
           Row(
               mainAxisSize: MainAxisSize.min,
               mainAxisAlignment: MainAxisAlignment.spaceEvenly, //spaceEvenly
@@ -422,7 +435,8 @@ Widget leftTitleWidgetsYearly(double value, TitleMeta meta) {
   return Text(text, style: style, textAlign: TextAlign.left);
 }
 
-SfCartesianChart getDefaultLineChartSub(bool isTileView) {
+SfCartesianChart getDefaultLineChartSub(
+    List<_ChartData> chartData, bool isTileView) {
   return SfCartesianChart(
     plotAreaBorderWidth: 0,
     //title: ChartTitle(text: '收支情况统计'),
@@ -432,18 +446,39 @@ SfCartesianChart getDefaultLineChartSub(bool isTileView) {
     primaryXAxis: NumericAxis(
         edgeLabelPlacement: EdgeLabelPlacement.shift,
         interval: 5,
-        majorGridLines: MajorGridLines(width: 0)),
+        majorGridLines: const MajorGridLines(width: 0)),
     primaryYAxis: NumericAxis(
-        labelFormat: '{value}%',
-        axisLine: AxisLine(width: 0),
-        majorTickLines: MajorTickLines(color: Colors.transparent)),
-    series: getLineSeries(isTileView),
+        labelFormat: '{value}',
+        axisLine: const AxisLine(width: 0),
+        majorTickLines: const MajorTickLines(color: Colors.transparent)),
+    series: getLineSeries(chartData, isTileView),
     tooltipBehavior: TooltipBehavior(enable: true),
   );
 }
 
-List<LineSeries<_ChartData, num>> getLineSeries(bool isTileView) {
-  final List<_ChartData> chartData = <_ChartData>[
+List<_ChartData> getLineChartSpot(List<double> pre, List<double> dataIn,
+    List<double> dataOut, LineChartType lcType) {
+  int n = dataIn.length;
+  List<_ChartData> spotList = [];
+  if (dataOut.length != n) return spotList;
+  if (lcType == LineChartType.pdf) {
+    for (int i = 0; i < n; i++) {
+      spotList.add(_ChartData(i + 1, dataIn[i], dataOut[i]));
+    }
+  } else if (lcType == LineChartType.cdf) {
+    double sum1 = pre[0], sum2 = pre[1];
+    for (int i = 0; i < n; i++) {
+      sum1 += dataIn[i];
+      sum2 += dataOut[i];
+      spotList.add(_ChartData(i + 1, sum1, sum2));
+    }
+  }
+  return spotList;
+}
+
+List<LineSeries<_ChartData, num>> getLineSeries(
+    List<_ChartData> chartData, bool isTileView) {
+  /*final List<_ChartData> chartData = <_ChartData>[
     _ChartData(2005, testDataIn[0], 28),
     _ChartData(2006, 24, 44),
     _ChartData(2007, 36, 48),
@@ -459,7 +494,7 @@ List<LineSeries<_ChartData, num>> getLineSeries(bool isTileView) {
     _ChartData(2017, 20, 10),
     _ChartData(2018, 90, 100),
     _ChartData(2019, 30, 50),
-  ];
+  ];*/
   return <LineSeries<_ChartData, num>>[
     LineSeries<_ChartData, num>(
         animationDuration: 2500,
@@ -468,17 +503,17 @@ List<LineSeries<_ChartData, num>> getLineSeries(bool isTileView) {
         xValueMapper: (_ChartData sales, _) => sales.x,
         yValueMapper: (_ChartData sales, _) => sales.y,
         width: 2,
-        name: 'Germany',
-        markerSettings: MarkerSettings(isVisible: true)),
+        name: '收入',
+        markerSettings: const MarkerSettings(isVisible: true)),
     LineSeries<_ChartData, num>(
         animationDuration: 2500,
         enableTooltip: true,
         dataSource: chartData,
         width: 2,
-        name: 'England',
+        name: '支出',
         xValueMapper: (_ChartData sales, _) => sales.x,
         yValueMapper: (_ChartData sales, _) => sales.y2,
-        markerSettings: MarkerSettings(isVisible: true)),
+        markerSettings: const MarkerSettings(isVisible: true)),
   ];
 }
 
