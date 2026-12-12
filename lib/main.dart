@@ -8,9 +8,7 @@
 
 import 'package:flutter/material.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
-import 'package:money_tracker/database/bill.dart';
 import 'package:money_tracker/database/dbprovider.dart';
-import 'package:money_tracker/pages/drawer.dart';
 import 'package:money_tracker/pages/home.dart';
 import 'package:money_tracker/pages/stats.dart';
 import 'package:money_tracker/pages/submit.dart';
@@ -28,9 +26,12 @@ void main() async {
     // String buildNumber = packageInfo.buildNumber;
   });
 
+
   DBProvider provider = await DBProvider.getInstanceAndInit(); // TODO: ChangeNotifierProvider 也会实例化
 
-  provider.fetchCates();
+  // 必须等分类/账户加载完再启动：否则记账页首帧读到的是空分类，
+  // 而加载完成后又没有任何通知，界面会一直空着
+  await provider.loadMeta();
 
   runApp(ChangeNotifierProvider(
     create: (context) => DBProvider(),
@@ -82,8 +83,6 @@ class MyStatefulWidget extends StatefulWidget {
 
 class _MyStatefulWidgetState extends State<MyStatefulWidget> {
   int _curPageIndex = 0;
-  static const TextStyle optionStyle =
-      TextStyle(fontSize: 30, fontWeight: FontWeight.bold);
 
   final GlobalKey<ScaffoldState> _scaffoldKey = GlobalKey<ScaffoldState>();
 
@@ -101,7 +100,8 @@ class _MyStatefulWidgetState extends State<MyStatefulWidget> {
   void initState() {
     bodyList_
       ..add(const HomePage())
-      ..add(const StatsPage());
+      ..add(StatsPage());
+      //..add(const SubmitPage());
     super.initState();
   }
 
