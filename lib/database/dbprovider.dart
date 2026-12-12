@@ -10,12 +10,14 @@ import 'account.dart';
 import 'bill.dart';
 import 'category.dart';
 import 'package:flutter/material.dart';
+import 'package:money_tracker/vars.dart';
 import 'package:path/path.dart' as p;
 import 'package:sqflite/sqflite.dart';
 
 /// 数据库版本。
 /// v1 → v2：分类区分收支、金额改存「分」、账单存分类 id、加账户维度、加软删除。
-const int kDbVersion = 2;
+/// v2 → v3：账户加期初余额（转账双账户 + 账户余额功能）。
+const int kDbVersion = 3;
 
 /// 默认账户。旧库迁移时，历史账单统一落到第一个账户。
 final List<Account> _defaultAccounts_ = <Account>[
@@ -88,6 +90,9 @@ class DBProvider with ChangeNotifier {
         if (oldVersion < 2) {
           await _migrateV1ToV2(db);
         }
+        if (oldVersion < 3) {
+          await _migrateV2ToV3(db);
+        }
       },
     );
   }
@@ -98,7 +103,8 @@ class DBProvider with ChangeNotifier {
         "name TEXT NOT NULL,"
         "type INTEGER NOT NULL DEFAULT 0,"
         "sort_order INTEGER NOT NULL DEFAULT 0,"
-        "archived INTEGER NOT NULL DEFAULT 0"
+        "archived INTEGER NOT NULL DEFAULT 0,"
+        "initial_balance_cents INTEGER NOT NULL DEFAULT 0"
         ");");
     await executor.execute("CREATE TABLE Categories ("
         "id INTEGER PRIMARY KEY AUTOINCREMENT,"
@@ -187,13 +193,35 @@ class DBProvider with ChangeNotifier {
     await executor.execute("DROP TABLE Categories_v1;");
   }
 
+  /// v2 → v3：账户加期初余额。
+  ///
+  /// 幂等：从 v1 直接升到 v3 时 [_createSchema] 已经建好了带该列的表，这里会跳过。
+  Future<void> _migrateV2ToV3(DatabaseExecutor executor) async {
+    await _ensureColumn(executor, "Accounts", "initial_balance_cents",
+        "INTEGER NOT NULL DEFAULT 0");
+  }
+
+  /// 列不存在才 ALTER，方便从任意旧版本升级、也方便重复执行
+  Future<void> _ensureColumn(DatabaseExecutor executor, String table,
+      String column, String definition) async {
+    final List<Map<String, dynamic>> columns =
+        await executor.rawQuery("PRAGMA table_info($table)");
+    final bool exists =
+        columns.any((Map<String, dynamic> row) => row["name"] == column);
+    if (!exists) {
+      await executor
+          .execute("ALTER TABLE $table ADD COLUMN $column $definition");
+    }
+  }
+
   /// 联表带出分类名/图标/账户名，展示层就不用再自己查一遍
   static const String _billSelect = "SELECT b.*, "
       "c.name AS category_name, c.icon AS category_icon, "
-      "a.name AS account_name "
+      "a.name AS account_name, ta.name AS transfer_account_name "
       "FROM Bills b "
       "LEFT JOIN Categories c ON c.id = b.category_id "
-      "LEFT JOIN Accounts a ON a.id = b.account_id ";
+      "LEFT JOIN Accounts a ON a.id = b.account_id "
+      "LEFT JOIN Accounts ta ON ta.id = b.transfer_account_id ";
 
   /// 统一的账单查询入口：所有条件可选、条件之间是 AND，默认只看未删除的。
   ///
@@ -352,9 +380,160 @@ class DBProvider with ChangeNotifier {
     return categories_.where((Category cate) => cate.type == type).toList();
   }
 
+  // -------------------------------------------------------------- 分类维护
+
   Future<void> insertCategory(Category cate) async {
     final Database database = await db;
-    await database.insert("Categories", cate.toMap());
+    await database.insert("Categories", cate.toMap()..remove("id"));
     await loadMeta();
+  }
+
+  Future<void> updateCategory(Category cate) async {
+    final int? id = cate.id;
+    if (id == null) {
+      return;
+    }
+    final Database database = await db;
+    await database.update("Categories", cate.toMap()..remove("id"),
+        where: "id = ?", whereArgs: <Object?>[id]);
+    await loadMeta();
+  }
+
+  /// 归档而不是硬删：历史账单通过 category_id 仍能显示原来的分类
+  Future<void> archiveCategory(int id) async {
+    final Database database = await db;
+    await database.update(
+      "Categories",
+      <String, dynamic>{"archived": 1},
+      where: "id = ?",
+      whereArgs: <Object?>[id],
+    );
+    await loadMeta();
+  }
+
+  /// 同类型内上移/下移一位，然后把该类型的 sort_order 重新编号（避免出现并列）
+  Future<void> moveCategory(int id, int delta) async {
+    final Database database = await db;
+    final List<Map<String, dynamic>> rows = await database.query(
+      "Categories",
+      where: "archived = 0",
+      orderBy: "type ASC, sort_order ASC, id ASC",
+    );
+    final List<Category> categories =
+        rows.map((Map<String, dynamic> row) => Category.fromMap(row)).toList();
+
+    final int index = categories.indexWhere((Category cate) => cate.id == id);
+    if (index < 0) {
+      return;
+    }
+    final int target = index + delta;
+    if (target < 0 || target >= categories.length) {
+      return;
+    }
+    // 不允许跨收支类型移动
+    if (categories[target].type != categories[index].type) {
+      return;
+    }
+
+    categories.insert(target, categories.removeAt(index));
+
+    final Map<int, int> counters = <int, int>{};
+    for (final Category cate in categories) {
+      final int order = counters[cate.type] ?? 0;
+      counters[cate.type] = order + 1;
+      if (cate.id != null) {
+        await database.update(
+          "Categories",
+          <String, dynamic>{"sort_order": order},
+          where: "id = ?",
+          whereArgs: <Object?>[cate.id],
+        );
+      }
+    }
+    await loadMeta();
+  }
+
+  // -------------------------------------------------------------- 账户维护
+
+  Future<void> insertAccount(Account account) async {
+    final Database database = await db;
+    await database.insert("Accounts", account.toMap()..remove("id"));
+    await loadMeta();
+  }
+
+  Future<void> updateAccount(Account account) async {
+    final int? id = account.id;
+    if (id == null) {
+      return;
+    }
+    final Database database = await db;
+    await database.update("Accounts", account.toMap()..remove("id"),
+        where: "id = ?", whereArgs: <Object?>[id]);
+    await loadMeta();
+  }
+
+  /// 归档而不是硬删：历史账单通过 account_id 仍能显示原来的账户
+  Future<void> archiveAccount(int id) async {
+    final Database database = await db;
+    await database.update(
+      "Accounts",
+      <String, dynamic>{"archived": 1},
+      where: "id = ?",
+      whereArgs: <Object?>[id],
+    );
+    await loadMeta();
+  }
+
+  /// 各账户当前余额（分）。
+  ///
+  /// 余额 = 期初 + 收入 − 支出 + 转入 − 转出，全部现算不落冗余字段。
+  /// 缺转入账户的历史转账（v1 迁移过来的那种）不参与计算，
+  /// 否则钱会凭空从一个账户上少掉。
+  Future<Map<int, int>> accountBalancesCents() async {
+    final Map<int, int> balances = <int, int>{};
+    for (final Account account in accounts_) {
+      final int? id = account.id;
+      if (id != null) {
+        balances[id] = account.initialBalanceCents;
+      }
+    }
+
+    final Database database = await db;
+
+    final List<Map<String, dynamic>> flow = await database.rawQuery(
+      "SELECT account_id AS aid, type, SUM(amount_cents) AS total FROM Bills "
+      "WHERE deleted_at IS NULL AND type IN (?, ?) "
+      "GROUP BY account_id, type",
+      <Object?>[BillType.outlay.index, BillType.income.index],
+    );
+    for (final Map<String, dynamic> row in flow) {
+      final int? aid = row["aid"] as int?;
+      if (aid == null) {
+        continue;
+      }
+      final int total = (row["total"] as int?) ?? 0;
+      final bool isIncome = (row["type"] as int) == BillType.income.index;
+      balances[aid] = (balances[aid] ?? 0) + (isIncome ? total : -total);
+    }
+
+    final List<Map<String, dynamic>> transfers = await database.rawQuery(
+      "SELECT account_id AS from_id, transfer_account_id AS to_id, "
+      "SUM(amount_cents) AS total FROM Bills "
+      "WHERE deleted_at IS NULL AND type = ? AND transfer_account_id IS NOT NULL "
+      "GROUP BY account_id, transfer_account_id",
+      <Object?>[BillType.transfer.index],
+    );
+    for (final Map<String, dynamic> row in transfers) {
+      final int? fromId = row["from_id"] as int?;
+      final int? toId = row["to_id"] as int?;
+      if (fromId == null || toId == null) {
+        continue;
+      }
+      final int total = (row["total"] as int?) ?? 0;
+      balances[fromId] = (balances[fromId] ?? 0) - total;
+      balances[toId] = (balances[toId] ?? 0) + total;
+    }
+
+    return balances;
   }
 }

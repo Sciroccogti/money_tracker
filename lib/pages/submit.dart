@@ -36,6 +36,12 @@ class _SubmitPageState extends State<SubmitPage>
   int? _selectedCategoryId;
   int? _selectedAccountId;
 
+  /// 转账的转入账户（仅转账 Tab 用）
+  int? _transferAccountId;
+
+  /// 用来判断 Tab 真的换了，避免 TabController 动画每帧都 setState
+  int _lastTabIndex = 0;
+
   // 金额和备注由 controller 持有。之前是每次 build 新建一个临时 Bill 对象、
   // 靠 validator 的副作用往里塞值——只要中间发生一次 rebuild（比如点分类），
   // 已经输入的金额就会被丢掉，确认按钮静默失效。
@@ -116,6 +122,7 @@ class _SubmitPageState extends State<SubmitPage>
       _selectedDate.value = DateTime.fromMillisecondsSinceEpoch(bill.occurredAt);
       _selectedCategoryId = bill.categoryId;
       _selectedAccountId = bill.accountId;
+      _transferAccountId = bill.transferAccountId;
       _amountController.text = bill.amount.toStringAsFixed(2);
       _noteController.text = bill.note;
     } else {
@@ -128,7 +135,24 @@ class _SubmitPageState extends State<SubmitPage>
       vsync: this,
       initialIndex: _tabIndexFor(bill?.type),
     );
+    _lastTabIndex = _tabController.index;
+    // 切到「转账」时底部账户选择器要隐藏，所以得跟着 Tab 重建
+    _tabController.addListener(_onTabChanged);
   }
+
+  void _onTabChanged() {
+    if (_tabController.index == _lastTabIndex) {
+      return;
+    }
+    _lastTabIndex = _tabController.index;
+    if (!mounted) {
+      return;
+    }
+    setState(() {});
+  }
+
+  /// 当前是否在「转账」Tab
+  bool get _isTransferTab => _tabController.index == BillType.transfer.index;
 
   @override
   void dispose() {
@@ -139,11 +163,13 @@ class _SubmitPageState extends State<SubmitPage>
   }
 
   Widget buildCategoryList(int tabIndex) {
+    // 转账没有分类概念，换成「转出 → 转入」面板
+    if (tabIndex == BillType.transfer.index) {
+      return _buildTransferPanel(context);
+    }
+
     final DBProvider provider = DBProvider.getInstance();
-    // 支出/收入各用各的分类；转账不做分类，沿用旧行为展示全部分类
-    final List<Category> cates = tabIndex == BillType.transfer.index
-        ? provider.categories_
-        : provider.categoriesOfType(tabIndex);
+    final List<Category> cates = provider.categoriesOfType(tabIndex);
 
     return GridView.builder(
         itemCount: cates.length,
@@ -176,6 +202,59 @@ class _SubmitPageState extends State<SubmitPage>
             ),
           );
         });
+  }
+
+  /// 转账 Tab：选转出、转入两个账户
+  Widget _buildTransferPanel(BuildContext context) {
+    final List<Account> accounts = DBProvider.getInstance().accounts_;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 20, 16, 8),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        mainAxisSize: MainAxisSize.min,
+        children: <Widget>[
+          Text(
+            '转账只是在两个账户之间划转，不计入收入或支出',
+            style: Theme.of(context).textTheme.bodySmall,
+          ),
+          const SizedBox(height: 20),
+          Row(
+            children: <Widget>[
+              Expanded(
+                child: _AccountDropdown(
+                  accounts: accounts,
+                  value: _selectedAccountId,
+                  hint: '转出账户',
+                  isExpanded: true,
+                  onChanged: (int? value) {
+                    setState(() {
+                      _selectedAccountId = value;
+                    });
+                  },
+                ),
+              ),
+              const Padding(
+                padding: EdgeInsets.symmetric(horizontal: 8),
+                child: Icon(Icons.arrow_forward, size: 18),
+              ),
+              Expanded(
+                child: _AccountDropdown(
+                  accounts: accounts,
+                  value: _transferAccountId,
+                  hint: '转入账户',
+                  isExpanded: true,
+                  onChanged: (int? value) {
+                    setState(() {
+                      _transferAccountId = value;
+                    });
+                  },
+                ),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
   }
 
   /// 日期按钮只显示到「天」，时分由旁边的时间按钮负责，
@@ -218,12 +297,24 @@ class _SubmitPageState extends State<SubmitPage>
     final int amountCents = (amount * 100).round();
     final int? categoryId = _selectedCategoryId;
     final int? accountId = _selectedAccountId;
+    final int? transferAccountId = _transferAccountId;
+    final bool isTransfer = _isTransferTab;
 
-    if (amountCents <= 0 || categoryId == null || accountId == null) {
-      // 之前这里什么都不做，用户只会觉得按钮坏了
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('请选择分类、账户并填写正确金额')),
-      );
+    if (amountCents <= 0 || accountId == null) {
+      _toast('请填写正确的金额并选择账户');
+      return false;
+    }
+    if (isTransfer) {
+      if (transferAccountId == null) {
+        _toast('请选择转入账户');
+        return false;
+      }
+      if (transferAccountId == accountId) {
+        _toast('转出和转入不能是同一个账户');
+        return false;
+      }
+    } else if (categoryId == null) {
+      _toast('请选择分类');
       return false;
     }
 
@@ -238,8 +329,9 @@ class _SubmitPageState extends State<SubmitPage>
           .millisecondsSinceEpoch,
       _noteController.text.trim(),
       id: editing?.id,
-      categoryId: categoryId,
-      transferAccountId: editing?.transferAccountId,
+      // 转账没有分类，只在账户之间划转
+      categoryId: isTransfer ? null : categoryId,
+      transferAccountId: isTransfer ? transferAccountId : null,
       refundOf: editing?.refundOf,
     );
 
@@ -249,6 +341,12 @@ class _SubmitPageState extends State<SubmitPage>
       provider.updateBill(bill);
     }
     return true;
+  }
+
+  void _toast(String message) {
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text(message)),
+    );
   }
 
   /// 编辑模式下的删除：确认并删除后关掉当前页
@@ -360,15 +458,17 @@ class _SubmitPageState extends State<SubmitPage>
                 ),
                 Row(
                   children: [
-                    _AccountDropdown(
-                      accounts: provider.accounts_,
-                      value: _selectedAccountId,
-                      onChanged: (int? value) {
-                        setState(() {
-                          _selectedAccountId = value;
-                        });
-                      },
-                    ),
+                    // 转账 Tab 的账户在面板里选（转出/转入），这里就不重复显示了
+                    if (!_isTransferTab)
+                      _AccountDropdown(
+                        accounts: provider.accounts_,
+                        value: _selectedAccountId,
+                        onChanged: (int? value) {
+                          setState(() {
+                            _selectedAccountId = value;
+                          });
+                        },
+                      ),
                     Expanded(
                       child: TextFormField(
                         controller: _noteController,
@@ -413,11 +513,15 @@ class _AccountDropdown extends StatelessWidget {
     required this.accounts,
     required this.value,
     required this.onChanged,
+    this.hint = '账户',
+    this.isExpanded = false,
   }) : super(key: key);
 
   final List<Account> accounts;
   final int? value;
   final ValueChanged<int?> onChanged;
+  final String hint;
+  final bool isExpanded;
 
   @override
   Widget build(BuildContext context) {
@@ -428,7 +532,8 @@ class _AccountDropdown extends StatelessWidget {
 
     return DropdownButton<int>(
       value: current,
-      hint: const Text('账户'),
+      hint: Text(hint),
+      isExpanded: isExpanded,
       underline: const SizedBox.shrink(),
       style: Theme.of(context).textTheme.bodyMedium,
       items: available

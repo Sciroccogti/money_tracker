@@ -67,14 +67,25 @@ class BillDayCard extends StatelessWidget {
         ),
         ...bills.map((Bill bill) {
           final Color color = _colorOf(bill.type);
+          final bool isTransfer = bill.type == BillType.transfer.index;
           // 有备注时标题用备注、副标题补分类；没备注就直接用分类当标题
           final bool hasNote = bill.note.trim().isNotEmpty;
-          final String title = hasNote ? bill.note : bill.categoryName;
+          final String title = hasNote
+              ? bill.note
+              : (bill.categoryName.isNotEmpty
+                  ? bill.categoryName
+                  : (isTransfer ? '转账' : ''));
           final List<String> subtitleParts = <String>[];
           if (hasNote && bill.categoryName.isNotEmpty) {
             subtitleParts.add(bill.categoryName);
           }
-          if (bill.accountName.isNotEmpty) {
+          if (isTransfer) {
+            if (bill.accountName.isNotEmpty) {
+              subtitleParts.add(bill.transferAccountName.isEmpty
+                  ? bill.accountName
+                  : '${bill.accountName} → ${bill.transferAccountName}');
+            }
+          } else if (bill.accountName.isNotEmpty) {
             subtitleParts.add(bill.accountName);
           }
           final String subtitle = subtitleParts.join(' · ');
@@ -87,7 +98,10 @@ class BillDayCard extends StatelessWidget {
                 : Text(subtitle,
                     style: Theme.of(context).textTheme.bodySmall),
             leading: Icon(
-              categoryIcons_[bill.categoryIcon] ?? Icons.category_outlined,
+              isTransfer
+                  ? Icons.swap_horiz
+                  : (categoryIcons_[bill.categoryIcon] ??
+                      Icons.category_outlined),
               color: color,
             ),
             trailing: Text(

@@ -39,10 +39,11 @@ class Bill {
   int createdAt;
   int updatedAt;
 
-  // 下面三个是联表查询带出来的展示字段，不参与写库
+  // 下面几个是联表查询带出来的展示字段，不参与写库
   String categoryName;
   String categoryIcon;
   String accountName;
+  String transferAccountName;
 
   Bill(
     this.accountId,
@@ -60,6 +61,7 @@ class Bill {
     this.categoryName = "",
     this.categoryIcon = "",
     this.accountName = "",
+    this.transferAccountName = "",
   });
 
   /// 金额（元），仅用于展示
@@ -102,6 +104,7 @@ class Bill {
       categoryName: map["category_name"] ?? "",
       categoryIcon: map["category_icon"] ?? "",
       accountName: map["account_name"] ?? "",
+      transferAccountName: map["transfer_account_name"] ?? "",
     );
   }
 }
