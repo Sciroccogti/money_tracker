@@ -17,7 +17,8 @@ import 'package:sqflite/sqflite.dart';
 /// 数据库版本。
 /// v1 → v2：分类区分收支、金额改存「分」、账单存分类 id、加账户维度、加软删除。
 /// v2 → v3：账户加期初余额（转账双账户 + 账户余额功能）。
-const int kDbVersion = 3;
+/// v3 → v4：分类/账户去重后加唯一约束，防止同名。
+const int kDbVersion = 4;
 
 /// 默认账户。旧库迁移时，历史账单统一落到第一个账户。
 final List<Account> _defaultAccounts_ = <Account>[
@@ -70,7 +71,16 @@ class DBProvider with ChangeNotifier {
   /// 未归档的分类，按 type、sort_order 排好
   List<Category> categories_ = <Category>[];
   Map<int, Category> catesById_ = <int, Category>{};
+
+  /// 可选账户（未归档），记账页/转账下拉用
   List<Account> accounts_ = <Account>[];
+
+  /// 已归档账户，账户页展示 + 恢复用；余额合计也要算上它们
+  List<Account> archivedAccounts_ = <Account>[];
+
+  /// 含已归档账户
+  List<Account> get allAccounts_ =>
+      <Account>[...accounts_, ...archivedAccounts_];
 
   Future<Database> get db async => _db;
 
@@ -92,6 +102,9 @@ class DBProvider with ChangeNotifier {
         }
         if (oldVersion < 3) {
           await _migrateV2ToV3(db);
+        }
+        if (oldVersion < 4) {
+          await _migrateV3ToV4(db);
         }
       },
     );
@@ -134,6 +147,11 @@ class DBProvider with ChangeNotifier {
         "CREATE INDEX idx_bills_category ON Bills(category_id, occurred_at);");
     await executor
         .execute("CREATE INDEX idx_bills_account ON Bills(account_id);");
+    // 同名分类/账户不允许同时存在；用部分唯一索引，这样归档后还能再建一个同名的
+    await executor.execute("CREATE UNIQUE INDEX idx_categories_name_type "
+        "ON Categories(name, type) WHERE archived = 0;");
+    await executor.execute("CREATE UNIQUE INDEX idx_accounts_name "
+        "ON Accounts(name) WHERE archived = 0;");
   }
 
   Future<void> _seedDefaults(DatabaseExecutor executor) async {
@@ -212,6 +230,54 @@ class DBProvider with ChangeNotifier {
       await executor
           .execute("ALTER TABLE $table ADD COLUMN $column $definition");
     }
+  }
+
+  /// v3 → v4：去重后加唯一约束，防止出现同名分类/账户。
+  ///
+  /// 旧实现没有唯一约束，用户可以在分类管理页建出两个「餐饮」。
+  /// 这里先把引用重复项的账单改指向保留的那条（id 最小的），再把重复项归档，
+  /// 最后建唯一索引 —— 顺序不能反，否则建索引会直接失败。
+  Future<void> _migrateV3ToV4(DatabaseExecutor executor) async {
+    // ---- 分类 ----
+    await executor.execute("UPDATE Bills SET category_id = ("
+        "SELECT MIN(c2.id) FROM Categories c2 "
+        "WHERE c2.archived = 0 "
+        "AND c2.name = (SELECT c1.name FROM Categories c1 WHERE c1.id = Bills.category_id) "
+        "AND c2.type = (SELECT c1.type FROM Categories c1 WHERE c1.id = Bills.category_id)) "
+        "WHERE category_id IN ("
+        "SELECT id FROM Categories WHERE archived = 0 AND id NOT IN "
+        "(SELECT MIN(id) FROM Categories WHERE archived = 0 GROUP BY name, type))");
+
+    await executor.execute("UPDATE Categories SET archived = 1 "
+        "WHERE archived = 0 AND id NOT IN "
+        "(SELECT MIN(id) FROM Categories WHERE archived = 0 GROUP BY name, type)");
+
+    // ---- 账户（account_id 与 transfer_account_id 都要改指向）----
+    await executor.execute("UPDATE Bills SET account_id = ("
+        "SELECT MIN(a2.id) FROM Accounts a2 "
+        "WHERE a2.archived = 0 "
+        "AND a2.name = (SELECT a1.name FROM Accounts a1 WHERE a1.id = Bills.account_id)) "
+        "WHERE account_id IN ("
+        "SELECT id FROM Accounts WHERE archived = 0 AND id NOT IN "
+        "(SELECT MIN(id) FROM Accounts WHERE archived = 0 GROUP BY name))");
+
+    await executor.execute("UPDATE Bills SET transfer_account_id = ("
+        "SELECT MIN(a2.id) FROM Accounts a2 "
+        "WHERE a2.archived = 0 "
+        "AND a2.name = (SELECT a1.name FROM Accounts a1 WHERE a1.id = Bills.transfer_account_id)) "
+        "WHERE transfer_account_id IN ("
+        "SELECT id FROM Accounts WHERE archived = 0 AND id NOT IN "
+        "(SELECT MIN(id) FROM Accounts WHERE archived = 0 GROUP BY name))");
+
+    await executor.execute("UPDATE Accounts SET archived = 1 "
+        "WHERE archived = 0 AND id NOT IN "
+        "(SELECT MIN(id) FROM Accounts WHERE archived = 0 GROUP BY name)");
+
+    // ---- 唯一约束（IF NOT EXISTS：v1 直升上来时 _createSchema 已经建过）----
+    await executor.execute("CREATE UNIQUE INDEX IF NOT EXISTS "
+        "idx_categories_name_type ON Categories(name, type) WHERE archived = 0;");
+    await executor.execute("CREATE UNIQUE INDEX IF NOT EXISTS "
+        "idx_accounts_name ON Accounts(name) WHERE archived = 0;");
   }
 
   /// 联表带出分类名/图标/账户名，展示层就不用再自己查一遍
@@ -364,12 +430,17 @@ class DBProvider with ChangeNotifier {
 
     final List<Map<String, dynamic>> accountMaps = await database.query(
       "Accounts",
-      where: "archived = 0",
       orderBy: "sort_order ASC, id ASC",
     );
     accounts_ = <Account>[];
+    archivedAccounts_ = <Account>[];
     for (final Map<String, dynamic> map in accountMaps) {
-      accounts_.add(Account.fromMap(map));
+      final Account account = Account.fromMap(map);
+      if (account.archived == 0) {
+        accounts_.add(account);
+      } else {
+        archivedAccounts_.add(account);
+      }
     }
 
     notifyListeners();
@@ -382,21 +453,33 @@ class DBProvider with ChangeNotifier {
 
   // -------------------------------------------------------------- 分类维护
 
-  Future<void> insertCategory(Category cate) async {
+  /// 返回 false 表示同类型下已存在同名分类（被唯一索引挡下）
+  Future<bool> insertCategory(Category cate) async {
     final Database database = await db;
-    await database.insert("Categories", cate.toMap()..remove("id"));
+    try {
+      await database.insert("Categories", cate.toMap()..remove("id"));
+    } on DatabaseException {
+      return false;
+    }
     await loadMeta();
+    return true;
   }
 
-  Future<void> updateCategory(Category cate) async {
+  /// 返回 false 表示改名后与已有分类重名
+  Future<bool> updateCategory(Category cate) async {
     final int? id = cate.id;
     if (id == null) {
-      return;
+      return false;
     }
     final Database database = await db;
-    await database.update("Categories", cate.toMap()..remove("id"),
-        where: "id = ?", whereArgs: <Object?>[id]);
+    try {
+      await database.update("Categories", cate.toMap()..remove("id"),
+          where: "id = ?", whereArgs: <Object?>[id]);
+    } on DatabaseException {
+      return false;
+    }
     await loadMeta();
+    return true;
   }
 
   /// 归档而不是硬删：历史账单通过 category_id 仍能显示原来的分类
@@ -437,39 +520,54 @@ class DBProvider with ChangeNotifier {
 
     categories.insert(target, categories.removeAt(index));
 
-    final Map<int, int> counters = <int, int>{};
-    for (final Category cate in categories) {
-      final int order = counters[cate.type] ?? 0;
-      counters[cate.type] = order + 1;
-      if (cate.id != null) {
-        await database.update(
-          "Categories",
-          <String, dynamic>{"sort_order": order},
-          where: "id = ?",
-          whereArgs: <Object?>[cate.id],
-        );
+    // 重排必须在一个事务里：中途失败会留下半套 sort_order，出现并列
+    await database.transaction((Transaction txn) async {
+      final Map<int, int> counters = <int, int>{};
+      for (final Category cate in categories) {
+        final int order = counters[cate.type] ?? 0;
+        counters[cate.type] = order + 1;
+        if (cate.id != null) {
+          await txn.update(
+            "Categories",
+            <String, dynamic>{"sort_order": order},
+            where: "id = ?",
+            whereArgs: <Object?>[cate.id],
+          );
+        }
       }
-    }
+    });
     await loadMeta();
   }
 
   // -------------------------------------------------------------- 账户维护
 
-  Future<void> insertAccount(Account account) async {
+  /// 返回 false 表示已存在同名账户
+  Future<bool> insertAccount(Account account) async {
     final Database database = await db;
-    await database.insert("Accounts", account.toMap()..remove("id"));
+    try {
+      await database.insert("Accounts", account.toMap()..remove("id"));
+    } on DatabaseException {
+      return false;
+    }
     await loadMeta();
+    return true;
   }
 
-  Future<void> updateAccount(Account account) async {
+  /// 返回 false 表示改名后与已有账户重名
+  Future<bool> updateAccount(Account account) async {
     final int? id = account.id;
     if (id == null) {
-      return;
+      return false;
     }
     final Database database = await db;
-    await database.update("Accounts", account.toMap()..remove("id"),
-        where: "id = ?", whereArgs: <Object?>[id]);
+    try {
+      await database.update("Accounts", account.toMap()..remove("id"),
+          where: "id = ?", whereArgs: <Object?>[id]);
+    } on DatabaseException {
+      return false;
+    }
     await loadMeta();
+    return true;
   }
 
   /// 归档而不是硬删：历史账单通过 account_id 仍能显示原来的账户
@@ -484,6 +582,18 @@ class DBProvider with ChangeNotifier {
     await loadMeta();
   }
 
+  /// 恢复归档账户
+  Future<void> unarchiveAccount(int id) async {
+    final Database database = await db;
+    await database.update(
+      "Accounts",
+      <String, dynamic>{"archived": 0},
+      where: "id = ?",
+      whereArgs: <Object?>[id],
+    );
+    await loadMeta();
+  }
+
   /// 各账户当前余额（分）。
   ///
   /// 余额 = 期初 + 收入 − 支出 + 转入 − 转出，全部现算不落冗余字段。
@@ -491,7 +601,8 @@ class DBProvider with ChangeNotifier {
   /// 否则钱会凭空从一个账户上少掉。
   Future<Map<int, int>> accountBalancesCents() async {
     final Map<int, int> balances = <int, int>{};
-    for (final Account account in accounts_) {
+    // 已归档账户也要算：否则归档一个还有余额的账户，总资产会凭空变少
+    for (final Account account in allAccounts_) {
       final int? id = account.id;
       if (id != null) {
         balances[id] = account.initialBalanceCents;

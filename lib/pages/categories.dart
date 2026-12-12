@@ -152,8 +152,9 @@ class _CategoriesPageState extends State<CategoriesPage> {
     }
     final String? icon = iconValue.isEmpty ? null : iconValue;
 
+    bool ok;
     if (category == null) {
-      await _provider.insertCategory(Category(
+      ok = await _provider.insertCategory(Category(
         name,
         type: type,
         icon: icon,
@@ -162,7 +163,12 @@ class _CategoriesPageState extends State<CategoriesPage> {
     } else {
       category.name = name;
       category.icon = icon;
-      await _provider.updateCategory(category);
+      ok = await _provider.updateCategory(category);
+    }
+    if (!ok) {
+      messenger.showSnackBar(
+        const SnackBar(content: Text('同类型下已经有同名分类了，换个名字吧')),
+      );
     }
   }
 

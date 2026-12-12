@@ -47,7 +47,8 @@ class _AccountsPageState extends State<AccountsPage> {
 
   int get _totalCents {
     int total = 0;
-    for (final Account account in _provider.accounts_) {
+    // 含已归档账户：余额查询里也算上了它们，否则归档会让总资产少一块
+    for (final Account account in _provider.allAccounts_) {
       final int? id = account.id;
       if (id != null) {
         total += _balances[id] ?? account.initialBalanceCents;
@@ -170,17 +171,23 @@ class _AccountsPageState extends State<AccountsPage> {
         ((double.tryParse(balanceController.text.trim()) ?? 0) * 100).round();
 
     if (account == null) {
-      await _provider.insertAccount(Account(
+      final bool ok = await _provider.insertAccount(Account(
         name,
         type: type,
         initialBalanceCents: cents,
         sortOrder: _provider.accounts_.length,
       ));
+      if (!ok) {
+        messenger.showSnackBar(const SnackBar(content: Text('已经有同名账户了')));
+      }
     } else {
       account.name = name;
       account.type = type;
       account.initialBalanceCents = cents;
-      await _provider.updateAccount(account);
+      final bool ok = await _provider.updateAccount(account);
+      if (!ok) {
+        messenger.showSnackBar(const SnackBar(content: Text('已经有同名账户了')));
+      }
     }
   }
 
@@ -194,13 +201,21 @@ class _AccountsPageState extends State<AccountsPage> {
       messenger.showSnackBar(const SnackBar(content: Text('至少要保留一个账户')));
       return;
     }
+    // 还有余额就归档，会让这笔钱从总资产里凭空消失
+    final int balance = _balances[id] ?? account.initialBalanceCents;
+    if (balance != 0) {
+      messenger.showSnackBar(SnackBar(
+        content: Text('这个账户还有 ${_money(balance)}，先转出或改成 0 再归档'),
+      ));
+      return;
+    }
 
     final bool? confirmed = await showDialog<bool>(
       context: context,
       builder: (BuildContext dialogContext) {
         return AlertDialog(
           title: Text('归档「${account.name}」？'),
-          content: const Text('归档后不再出现在记账页的账户列表里，历史账单不受影响。'),
+          content: const Text('归档后不再出现在记账页的账户列表里，随时可以在这里恢复。'),
           actions: <Widget>[
             TextButton(
               onPressed: () => Navigator.of(dialogContext).pop(false),
@@ -219,9 +234,68 @@ class _AccountsPageState extends State<AccountsPage> {
     }
   }
 
+  Future<void> _unarchiveAccount(Account account) async {
+    final int? id = account.id;
+    if (id == null) {
+      return;
+    }
+    await _provider.unarchiveAccount(id);
+  }
+
+  Widget _buildAccountTile(Account account) {
+    final int balance = _balances[account.id] ?? account.initialBalanceCents;
+    return ListTile(
+      leading: Icon(_iconFor(account.type)),
+      title: Text(account.name),
+      subtitle: Text(AccountType.label(account.type)),
+      trailing: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: <Widget>[
+          Text(
+            _money(balance),
+            style: TextStyle(
+              fontSize: 16,
+              fontWeight: FontWeight.w600,
+              color: balance < 0 ? Colors.red : null,
+            ),
+          ),
+          PopupMenuButton<String>(
+            onSelected: (String value) {
+              if (value == 'edit') {
+                _editAccount(account);
+              } else if (value == 'archive') {
+                _archiveAccount(account);
+              }
+            },
+            itemBuilder: (BuildContext context) {
+              return const <PopupMenuEntry<String>>[
+                PopupMenuItem<String>(value: 'edit', child: Text('编辑')),
+                PopupMenuItem<String>(value: 'archive', child: Text('归档')),
+              ];
+            },
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildArchivedTile(Account account) {
+    final int balance = _balances[account.id] ?? account.initialBalanceCents;
+    return ListTile(
+      leading: Icon(_iconFor(account.type), color: Colors.grey),
+      title: Text(account.name, style: const TextStyle(color: Colors.grey)),
+      subtitle: Text('已归档 · 余额 ${_money(balance)}'),
+      trailing: TextButton(
+        onPressed: () => _unarchiveAccount(account),
+        child: const Text('恢复'),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final List<Account> accounts = _provider.accounts_;
+    final List<Account> archived = _provider.archivedAccounts_;
     final int total = _totalCents;
 
     return Scaffold(
@@ -235,50 +309,21 @@ class _AccountsPageState extends State<AccountsPage> {
         children: <Widget>[
           _TotalCard(totalCents: total),
           Expanded(
-            child: accounts.isEmpty
+            child: (accounts.isEmpty && archived.isEmpty)
                 ? const Center(child: Text('还没有账户'))
-                : ListView.builder(
-                    itemCount: accounts.length,
-                    itemBuilder: (BuildContext context, int index) {
-                      final Account account = accounts[index];
-                      final int balance =
-                          _balances[account.id] ?? account.initialBalanceCents;
-                      return ListTile(
-                        leading: Icon(_iconFor(account.type)),
-                        title: Text(account.name),
-                        subtitle: Text(AccountType.label(account.type)),
-                        trailing: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: <Widget>[
-                            Text(
-                              _money(balance),
-                              style: TextStyle(
-                                fontSize: 16,
-                                fontWeight: FontWeight.w600,
-                                color: balance < 0 ? Colors.red : null,
-                              ),
-                            ),
-                            PopupMenuButton<String>(
-                              onSelected: (String value) {
-                                if (value == 'edit') {
-                                  _editAccount(account);
-                                } else if (value == 'archive') {
-                                  _archiveAccount(account);
-                                }
-                              },
-                              itemBuilder: (BuildContext context) {
-                                return const <PopupMenuEntry<String>>[
-                                  PopupMenuItem<String>(
-                                      value: 'edit', child: Text('编辑')),
-                                  PopupMenuItem<String>(
-                                      value: 'archive', child: Text('归档')),
-                                ];
-                              },
-                            ),
-                          ],
+                : ListView(
+                    children: <Widget>[
+                      ...accounts.map(_buildAccountTile),
+                      if (archived.isNotEmpty) ...<Widget>[
+                        const Divider(height: 24),
+                        Padding(
+                          padding: const EdgeInsets.fromLTRB(16, 0, 16, 4),
+                          child: Text('已归档',
+                              style: Theme.of(context).textTheme.titleSmall),
                         ),
-                      );
-                    },
+                        ...archived.map(_buildArchivedTile),
+                      ],
+                    ],
                   ),
           ),
         ],
