@@ -67,6 +67,8 @@ bool kDebugMode = true;
 List<double> testDataIn = [15.1, 18.2, 12.4, 19.8, 19.8, 32.6, 33.7];
 List<double> testDataOut = [3.6, 7.2, 0.2, 1.0, 12.4, 5, 4.3];
 
+List<int> monthDays = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+
 const List<String> chineseWeek = ["", "周一", "周二", "周三", "周四", "周五", "周六", "周日"];
 
 enum BillType {

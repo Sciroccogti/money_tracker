@@ -31,7 +31,9 @@ void main() async {
 
   DBProvider provider = await DBProvider.getInstanceAndInit(); // TODO: ChangeNotifierProvider 也会实例化
 
-  provider.fetchCates();
+  // 必须等分类/账户加载完再启动：否则记账页首帧读到的是空分类，
+  // 而加载完成后又没有任何通知，界面会一直空着
+  await provider.loadMeta();
 
   runApp(ChangeNotifierProvider(
     create: (context) => DBProvider(),

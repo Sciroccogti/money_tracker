@@ -3,31 +3,48 @@
  * @author Sciroccogti (scirocco_gti@yeah.net)
  * @brief ref: https://github.com/mCyp/flutter_hoo
  * @date 2022-08-10 23:42:38
- * @modified: 2022-08-13 16:08:22
+ * @modified: 2026-12-12
  */
 
+import 'account.dart';
 import 'bill.dart';
 import 'category.dart';
 import 'package:flutter/material.dart';
 import 'package:path/path.dart' as p;
 import 'package:sqflite/sqflite.dart';
 
+/// 数据库版本。
+/// v1 → v2：分类区分收支、金额改存「分」、账单存分类 id、加账户维度、加软删除。
+const int kDbVersion = 2;
 
-List<Category> _defaultCategories_ = [
-  Category("数码", "数码-手机"),
-  Category("工资", "工资条"),
-  Category("交通", "公交"),
-  Category("娱乐", "娱乐设施"),
-  Category("教育", "教育"),
-  Category("理财", "理财"),
-  Category("餐饮", "餐饮"),
-  Category("日用", "日用"),
-  Category("通讯", "通讯"),
-  Category("运动", "棒球"),
-  Category("化妆", "化妆品"),
-  Category("住房", "住房"),
-  Category("医疗", "医疗"),
-  Category("购物", "购物"),
+/// 默认账户。旧库迁移时，历史账单统一落到第一个账户。
+final List<Account> _defaultAccounts_ = <Account>[
+  Account("现金", type: AccountType.cash, sortOrder: 0),
+  Account("支付宝", type: AccountType.eWallet, sortOrder: 1),
+  Account("微信", type: AccountType.eWallet, sortOrder: 2),
+  Account("银行卡", type: AccountType.debitCard, sortOrder: 3),
+];
+
+/// 默认分类：支出、收入两套，type 让记账页可以按 Tab 过滤。
+final List<Category> _defaultCategories_ = <Category>[
+  Category("餐饮", type: 0, icon: "餐饮", sortOrder: 0),
+  Category("交通", type: 0, icon: "公交", sortOrder: 1),
+  Category("购物", type: 0, icon: "购物", sortOrder: 2),
+  Category("日用", type: 0, icon: "日用", sortOrder: 3),
+  Category("住房", type: 0, icon: "住房", sortOrder: 4),
+  Category("通讯", type: 0, icon: "通讯", sortOrder: 5),
+  Category("娱乐", type: 0, icon: "娱乐设施", sortOrder: 6),
+  Category("医疗", type: 0, icon: "医疗", sortOrder: 7),
+  Category("教育", type: 0, icon: "教育", sortOrder: 8),
+  Category("运动", type: 0, icon: "棒球", sortOrder: 9),
+  Category("化妆", type: 0, icon: "化妆品", sortOrder: 10),
+  Category("数码", type: 0, icon: "数码-手机", sortOrder: 11),
+  Category("理财", type: 0, icon: "理财", sortOrder: 12),
+  Category("其他支出", type: 0, sortOrder: 13),
+  Category("工资", type: 1, icon: "工资条", sortOrder: 0),
+  Category("奖金", type: 1, icon: "工资条", sortOrder: 1),
+  Category("理财收益", type: 1, icon: "理财", sortOrder: 2),
+  Category("其他收入", type: 1, sortOrder: 3),
 ];
 
 class DBProvider with ChangeNotifier {
@@ -47,133 +64,297 @@ class DBProvider with ChangeNotifier {
 
   // DBProvider
   static late Database _db;
-  int billsLength = 0;
-  Map<String, Category> cates_ = {};
+
+  /// 未归档的分类，按 type、sort_order 排好
+  List<Category> categories_ = <Category>[];
+  Map<int, Category> catesById_ = <int, Category>{};
+  List<Account> accounts_ = <Account>[];
 
   Future<Database> get db async => _db;
 
   Future<Database> _initDB() async {
-    String databasePath = await getDatabasesPath();
-    String path = p.join(databasePath, "money_tracker.db");
-    // open the database
-    return await openDatabase(path, version: 1,
-        onCreate: (Database db, int version) async {
-      // When creating the db, create the table
-      // Table Bill
-      await db.execute("CREATE TABLE Bills ("
-          "id INTEGER PRIMARY KEY AUTOINCREMENT,"
-          "account INTEGER,"
-          "type INTEGER,"
-          "amount REAL,"
-          "time INTEGER,"
-          "name TEXT,"
-          "category TEXT,"
-          "originID INTEGER"
-          ");");
-      // Table Categories
-      await db.execute("CREATE TABLE Categories ("
-          "id INTEGER PRIMARY KEY AUTOINCREMENT,"
-          "category TEXT,"
-          "type INTEGER,"
-          "icon TEXT"
-          ");");
-
-      for (Category cate in _defaultCategories_) {
-        int id = await db.insert("Categories", cate.toMap(),
-            conflictAlgorithm: ConflictAlgorithm.fail);
-      }
-      billsLength = 0;
-    }, onOpen: (Database db) async {
-      billsLength = Sqflite.firstIntValue(
-              await db.rawQuery("SELECT COUNT(*) FROM Bills")) ??
-          0;
-    });
+    final String databasePath = await getDatabasesPath();
+    final String path = p.join(databasePath, "money_tracker.db");
+    return openDatabase(
+      path,
+      version: kDbVersion,
+      onCreate: (Database db, int version) async {
+        // 新装直接建 v2 结构
+        await _createSchema(db);
+        await _seedDefaults(db);
+      },
+      onUpgrade: (Database db, int oldVersion, int newVersion) async {
+        // sqflite 的 version 回调本身跑在事务里，抛异常会整体回滚
+        if (oldVersion < 2) {
+          await _migrateV1ToV2(db);
+        }
+      },
+    );
   }
 
-// Future _onCreate(Database db, int version) async {}
+  Future<void> _createSchema(DatabaseExecutor executor) async {
+    await executor.execute("CREATE TABLE Accounts ("
+        "id INTEGER PRIMARY KEY AUTOINCREMENT,"
+        "name TEXT NOT NULL,"
+        "type INTEGER NOT NULL DEFAULT 0,"
+        "sort_order INTEGER NOT NULL DEFAULT 0,"
+        "archived INTEGER NOT NULL DEFAULT 0"
+        ");");
+    await executor.execute("CREATE TABLE Categories ("
+        "id INTEGER PRIMARY KEY AUTOINCREMENT,"
+        "name TEXT NOT NULL,"
+        "type INTEGER NOT NULL DEFAULT 0,"
+        "icon TEXT,"
+        "sort_order INTEGER NOT NULL DEFAULT 0,"
+        "archived INTEGER NOT NULL DEFAULT 0"
+        ");");
+    await executor.execute("CREATE TABLE Bills ("
+        "id INTEGER PRIMARY KEY AUTOINCREMENT,"
+        "account_id INTEGER NOT NULL,"
+        "transfer_account_id INTEGER,"
+        "type INTEGER NOT NULL,"
+        "amount_cents INTEGER NOT NULL,"
+        "occurred_at INTEGER NOT NULL,"
+        "category_id INTEGER,"
+        "note TEXT,"
+        "refund_of INTEGER,"
+        "deleted_at INTEGER,"
+        "created_at INTEGER NOT NULL,"
+        "updated_at INTEGER NOT NULL"
+        ");");
+    await executor
+        .execute("CREATE INDEX idx_bills_occurred_at ON Bills(occurred_at);");
+    await executor.execute(
+        "CREATE INDEX idx_bills_category ON Bills(category_id, occurred_at);");
+    await executor
+        .execute("CREATE INDEX idx_bills_account ON Bills(account_id);");
+  }
 
-  void insertBill(Bill bill) async {
-    Database database = await db;
-    int id = await database.insert("Bills", bill.toMap(),
-        conflictAlgorithm: ConflictAlgorithm.fail);
-    billsLength++;
+  Future<void> _seedDefaults(DatabaseExecutor executor) async {
+    for (final Account account in _defaultAccounts_) {
+      await executor.insert("Accounts", account.toMap());
+    }
+    for (final Category category in _defaultCategories_) {
+      await executor.insert("Categories", category.toMap());
+    }
+  }
+
+  /// v1 → v2 数据迁移，尽量不丢东西：
+  /// - 金额 REAL(元) → INTEGER(分)，四舍五入
+  /// - 分类名 → 分类 id（按名字匹配；匹配不上的旧分类补建一条）
+  /// - 历史账单统一挂到第一个默认账户（v1 根本没采集过账户）
+  /// - time → occurred_at，name → note，originID → refund_of
+  Future<void> _migrateV1ToV2(DatabaseExecutor executor) async {
+    // 1. 旧表改名留作数据源
+    await executor.execute("ALTER TABLE Bills RENAME TO Bills_v1;");
+    await executor.execute("ALTER TABLE Categories RENAME TO Categories_v1;");
+
+    // 2. 建 v2 结构与默认数据
+    await _createSchema(executor);
+    await _seedDefaults(executor);
+
+    // 3. 旧库里独有的分类（自定义/改名过的）补进来，避免账单丢分类
+    await executor.execute("INSERT INTO Categories (name, type, icon, sort_order) "
+        "SELECT v.category, 0, v.icon, 99 FROM Categories_v1 v "
+        "WHERE v.category IS NOT NULL AND v.category <> '' "
+        "AND NOT EXISTS (SELECT 1 FROM Categories c WHERE c.name = v.category);");
+    await executor.execute("INSERT INTO Categories (name, type, sort_order) "
+        "SELECT DISTINCT b.category, 0, 99 FROM Bills_v1 b "
+        "WHERE b.category IS NOT NULL AND b.category <> '' "
+        "AND NOT EXISTS (SELECT 1 FROM Categories c WHERE c.name = b.category);");
+
+    // 4. 迁移账单
+    await executor.execute("INSERT INTO Bills ("
+        "id, account_id, transfer_account_id, type, amount_cents, occurred_at, "
+        "category_id, note, refund_of, deleted_at, created_at, updated_at) "
+        "SELECT b.id, "
+        "(SELECT id FROM Accounts ORDER BY id LIMIT 1), "
+        "NULL, "
+        "COALESCE(b.type, 0), "
+        "CAST(ROUND(COALESCE(b.amount, 0) * 100) AS INTEGER), "
+        "COALESCE(b.time, 0), "
+        "(SELECT c.id FROM Categories c WHERE c.name = b.category "
+        "ORDER BY c.id LIMIT 1), "
+        "COALESCE(b.name, ''), "
+        "b.originID, "
+        "NULL, "
+        "COALESCE(b.time, 0), "
+        "COALESCE(b.time, 0) "
+        "FROM Bills_v1 b;");
+
+    // 5. 清理旧表
+    await executor.execute("DROP TABLE Bills_v1;");
+    await executor.execute("DROP TABLE Categories_v1;");
+  }
+
+  /// 联表带出分类名/图标/账户名，展示层就不用再自己查一遍
+  static const String _billSelect = "SELECT b.*, "
+      "c.name AS category_name, c.icon AS category_icon, "
+      "a.name AS account_name "
+      "FROM Bills b "
+      "LEFT JOIN Categories c ON c.id = b.category_id "
+      "LEFT JOIN Accounts a ON a.id = b.account_id ";
+
+  /// 统一的账单查询入口：所有条件可选、条件之间是 AND，默认只看未删除的。
+  ///
+  /// 时间区间是左闭右开 [start, endExclusive)。
+  Future<List<Bill>> queryBills({
+    String? keyword,
+    int? type,
+    int? categoryId,
+    int? accountId,
+    DateTime? start,
+    DateTime? endExclusive,
+    int? limit,
+  }) async {
+    final List<String> conditions = <String>["b.deleted_at IS NULL"];
+    final List<Object?> args = <Object?>[];
+
+    if (type != null) {
+      conditions.add("b.type = ?");
+      args.add(type);
+    }
+    if (categoryId != null) {
+      conditions.add("b.category_id = ?");
+      args.add(categoryId);
+    }
+    if (accountId != null) {
+      conditions.add("b.account_id = ?");
+      args.add(accountId);
+    }
+    if (start != null) {
+      conditions.add("b.occurred_at >= ?");
+      args.add(start.millisecondsSinceEpoch);
+    }
+    if (endExclusive != null) {
+      conditions.add("b.occurred_at < ?");
+      args.add(endExclusive.millisecondsSinceEpoch);
+    }
+    final String keywordText = (keyword ?? '').trim();
+    if (keywordText.isNotEmpty) {
+      // instr 是纯子串匹配，不用处理 LIKE 里 % 和 _ 的转义
+      conditions.add("(instr(lower(ifnull(b.note, '')), lower(?)) > 0 "
+          "OR instr(lower(ifnull(c.name, '')), lower(?)) > 0)");
+      args.add(keywordText);
+      args.add(keywordText);
+    }
+
+    String sql = "$_billSelect WHERE ${conditions.join(" AND ")} "
+        "ORDER BY b.occurred_at DESC, b.id DESC";
+    if (limit != null) {
+      sql = "$sql LIMIT ?";
+      args.add(limit);
+    }
+
+    final Database database = await db;
+    final List<Map<String, dynamic>> maps_ = await database.rawQuery(sql, args);
+    final List<Bill> results_ = <Bill>[];
+    for (final Map<String, dynamic> map in maps_) {
+      results_.add(Bill.fromMap(map));
+    }
+    return results_;
+  }
+
+  Future<void> insertBill(Bill bill) async {
+    final int now = DateTime.now().millisecondsSinceEpoch;
+    final Map<String, dynamic> values = bill.toMap()
+      ..remove("id")
+      ..remove("deleted_at")
+      ..["created_at"] = bill.createdAt > 0 ? bill.createdAt : now
+      ..["updated_at"] = now;
+    final Database database = await db;
+    await database.insert("Bills", values);
     notifyListeners();
   }
 
-  void insertBillRaw(Bill bill) async {
-    Database database = await db;
-    await database.rawInsert(
-        "INSERT INTO Bills (id account type amount time name category origin)"
-        "VALUES (?, ?, ?, ?, ?, ?);",
-        [
-          bill.id,
-          bill.account,
-          bill.type,
-          bill.amount,
-          bill.time,
-          bill.name,
-          bill.category,
-          bill.originID
-        ]);
-    billsLength++;
+  /// 按 id 覆盖更新；created_at 保持不变
+  Future<void> updateBill(Bill bill) async {
+    final int? id = bill.id;
+    if (id == null) {
+      return;
+    }
+    final int now = DateTime.now().millisecondsSinceEpoch;
+    final Map<String, dynamic> values = bill.toMap()
+      ..remove("id")
+      ..remove("created_at")
+      ..["updated_at"] = now;
+    final Database database = await db;
+    await database.update("Bills", values,
+        where: "id = ?", whereArgs: <Object?>[id]);
     notifyListeners();
   }
 
-  Future<List<Bill>> getBills() async {
-    Database database = await db;
-    List<Map<String, dynamic>> maps_ = await database.query(
+  /// 软删除：只打时间戳，数据还在，可以撤销
+  Future<void> deleteBill(int id) async {
+    final int now = DateTime.now().millisecondsSinceEpoch;
+    final Database database = await db;
+    await database.update(
       "Bills",
+      <String, dynamic>{"deleted_at": now, "updated_at": now},
+      where: "id = ?",
+      whereArgs: <Object?>[id],
     );
+    notifyListeners();
+  }
 
-    List<Bill> results_ = [];
-    for (Map<String, dynamic> map in maps_) {
-      results_.add(Bill.fromMap(map));
+  /// 撤销删除
+  Future<void> restoreBill(Bill bill) async {
+    final int? id = bill.id;
+    if (id == null) {
+      return;
     }
-
-    return results_;
+    final int now = DateTime.now().millisecondsSinceEpoch;
+    final Database database = await db;
+    await database.update(
+      "Bills",
+      <String, dynamic>{"deleted_at": null, "updated_at": now},
+      where: "id = ?",
+      whereArgs: <Object?>[id],
+    );
+    notifyListeners();
   }
 
-  Future<List<Bill>> getBillByRange(DateTimeRange range) async {
-    Database database = await db;
-    List<Map<String, dynamic>> maps_ = await database.query("Bills",
-        where: "time >= ? and time <= ?",
-        whereArgs: [
-          range.start.millisecondsSinceEpoch,
-          range.end.millisecondsSinceEpoch
-        ]);
+  /// 加载分类和账户（启动时调用一次，分类变更后再调）
+  Future<void> loadMeta() async {
+    final Database database = await db;
 
-    List<Bill> results_ = [];
-    for (Map<String, dynamic> map in maps_) {
-      results_.add(Bill.fromMap(map));
-    }
-
-    return results_;
-  }
-
-  void fetchCates() async {
-    DBProvider provider = DBProvider.getInstance();
-    cates_ = await provider.getCategories();
-  }
-
-  void insertCategory(Category cate) async {
-    Database database = await db;
-    int id = await database.insert("Categories", cate.toMap(),
-        conflictAlgorithm: ConflictAlgorithm.fail);
-    notifyListeners(); // TODO: should we?
-  }
-
-  Future<Map<String, Category>> getCategories() async {
-    Database database = await db;
-    List<Map<String, dynamic>> maps_ = await database.query(
+    final List<Map<String, dynamic>> cateMaps = await database.query(
       "Categories",
+      where: "archived = 0",
+      orderBy: "type ASC, sort_order ASC, id ASC",
     );
-    Map<String, Category> results_ = {};
-
-    for (Map<String, dynamic> map in maps_) {
-      Category cate = Category.fromMap(map);
-      results_[cate.category] = cate;
+    categories_ = <Category>[];
+    catesById_ = <int, Category>{};
+    for (final Map<String, dynamic> map in cateMaps) {
+      final Category cate = Category.fromMap(map);
+      categories_.add(cate);
+      final int? id = cate.id;
+      if (id != null) {
+        catesById_[id] = cate;
+      }
     }
 
-    return results_;
+    final List<Map<String, dynamic>> accountMaps = await database.query(
+      "Accounts",
+      where: "archived = 0",
+      orderBy: "sort_order ASC, id ASC",
+    );
+    accounts_ = <Account>[];
+    for (final Map<String, dynamic> map in accountMaps) {
+      accounts_.add(Account.fromMap(map));
+    }
+
+    notifyListeners();
+  }
+
+  /// 某种账单类型可选的分类（0 支出 / 1 收入）
+  List<Category> categoriesOfType(int type) {
+    return categories_.where((Category cate) => cate.type == type).toList();
+  }
+
+  Future<void> insertCategory(Category cate) async {
+    final Database database = await db;
+    await database.insert("Categories", cate.toMap());
+    await loadMeta();
   }
 }
