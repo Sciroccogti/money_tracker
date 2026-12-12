@@ -1,525 +1,535 @@
 /*
  * @file stats.dart
- * @author Sciroccogti (scirocco_gti@yeah.net)
- * @brief 
+ * @brief 统计页：月度收支汇总 + 近 6 个月趋势 + 分类占比。
+ *        数据全部来自数据库（以前这里用的是 vars.dart 里的假数据）。
  * @date 2022-08-10 21:53:00
- * @modified: 2022-08-10 21:53:12
+ * @modified: 2026-12-12
  */
-//import 'package:fl_chart_app/presentation/resources/app_resources.dart';
+
 import 'package:fl_chart/fl_chart.dart';
 import 'package:flutter/material.dart';
+import 'package:money_tracker/database/bill.dart';
+import 'package:money_tracker/database/bill_stats.dart';
+import 'package:money_tracker/database/dbprovider.dart';
 import 'package:money_tracker/vars.dart';
-import 'package:money_tracker/pages/home.dart';
-import 'package:syncfusion_flutter_charts/charts.dart';
-import 'dart:math';
-import 'dart:core';
+import 'package:month_year_picker/month_year_picker.dart';
+
+/// 饼图配色，循环使用
+const List<Color> _pieColors = <Color>[
+  Color(0xFFE57373),
+  Color(0xFF64B5F6),
+  Color(0xFF81C784),
+  Color(0xFFFFB74D),
+  Color(0xFFBA68C8),
+  Color(0xFF4DB6AC),
+  Color(0xFFF06292),
+  Color(0xFF9575CD),
+];
+
+/// 饼图最多画几个分类，其余合并成「其他」
+const int _maxPieSlices = 7;
+
+/// 趋势图看几个月
+const int _trendMonths = 6;
 
 class StatsPage extends StatefulWidget {
-  StatsPage({Key? key}) : super(key: key);
+  const StatsPage({Key? key}) : super(key: key);
 
   @override
   State<StatsPage> createState() => _StatsPageState();
 }
 
 class _StatsPageState extends State<StatsPage> {
-  int lCnt = 0, pCnt = 0;
-  ChartType cType = ChartType.line;
-  LineChartType lcType = LineChartType.pdf;
-  BillType bType = BillType.income;
-  List<double> preAsset = [0.0, 0.0];
+  final DBProvider _provider = DBProvider.getInstance();
+  final DateTime _now = DateTime.now();
+
+  late int _year = _now.year;
+  late int _month = _now.month;
+
+  /// 选中月往前 [_trendMonths] 个月的全部账单，一次查完
+  List<Bill> _bills = const <Bill>[];
+  int _loadToken = 0;
+
+  /// 饼图看支出还是收入
+  int _pieType = BillType.outlay.index;
+
+  @override
+  void initState() {
+    super.initState();
+    _provider.addListener(_reload);
+    _reload();
+  }
+
+  @override
+  void dispose() {
+    _provider.removeListener(_reload);
+    super.dispose();
+  }
+
+  Future<void> _reload() async {
+    final int token = ++_loadToken;
+    final List<Bill> bills = await _provider.queryBills(
+      start: DateTime(_year, _month - (_trendMonths - 1)),
+      endExclusive: DateTime(_year, _month + 1),
+    );
+    if (!mounted || token != _loadToken) {
+      return;
+    }
+    setState(() {
+      _bills = bills;
+    });
+  }
+
+  /// 选中月内的账单
+  List<Bill> get _monthBills => _bills.where((Bill bill) {
+        final DateTime time = bill.occurredDateTime;
+        return time.year == _year && time.month == _month;
+      }).toList();
+
+  Future<void> _pickMonth() async {
+    final Locale localeObj = Localizations.localeOf(context);
+    final DateTime? selected = await showMonthYearPicker(
+      context: context,
+      initialDate: DateTime(_year, _month),
+      firstDate: DateTime(1999),
+      lastDate: _now,
+      locale: localeObj,
+    );
+    if (selected == null) {
+      return;
+    }
+    setState(() {
+      _year = selected.year;
+      _month = selected.month;
+    });
+    _reload();
+  }
 
   @override
   Widget build(BuildContext context) {
-    String titleTxt = "";
-    if (cType == ChartType.line) {
-      titleTxt = lcType == LineChartType.pdf ? "本周期各时段统计量" : "本周期累积统计量";
-    } else if (cType == ChartType.pie) {
-      titleTxt = bType == BillType.income ? "本周期收入条目占比" : "本周期支出条目占比";
-    }
-
-    List<_ChartData> chartWeeklyData =
-        getLineChartSpot(preAsset, testDataIn, testDataOut, lcType);
+    final List<Bill> monthBills = _monthBills;
 
     return Scaffold(
-      //child: Text("统计数据 $cnt"),
       appBar: AppBar(
         centerTitle: true,
-        title: Text(
-          titleTxt,
-          textAlign: TextAlign.center,
-          maxLines: 1,
-          overflow: TextOverflow.ellipsis, // 显示不完，就在后面显示..
-          style: TextStyle(
-            fontSize: 20.0, // 文字大小
-            color: primaryColor, // 文字颜色
+        title: InkWell(
+          onTap: _pickMonth,
+          child: Row(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: <Widget>[
+              Text("$_year-${_month.toString().padLeft(2, '0')}"),
+              const Icon(Icons.arrow_drop_down),
+            ],
           ),
         ),
       ),
-      body: ListView(
-        //mainAxisSize: MainAxisSize.min,
-        //mainAxisAlignment: MainAxisAlignment.center, //spaceEvenly
-        children: [
-          //getWeeklyLineChart(preAsset, testDataIn, testDataOut, lcType),
-          getDefaultLineChartSub(chartWeeklyData, true),
-          Row(
-              mainAxisSize: MainAxisSize.min,
-              mainAxisAlignment: MainAxisAlignment.spaceEvenly, //spaceEvenly
-              children: [
-                ElevatedButton(
-                  child: const Icon(Icons.query_stats),
-                  onPressed: () {
+      body: _bills.isEmpty
+          ? const Center(child: Text('这段时间还没有账单'))
+          : ListView(
+              padding: const EdgeInsets.fromLTRB(10, 10, 10, 20),
+              children: <Widget>[
+                _SummaryCard(totals: sumBills(monthBills)),
+                const SizedBox(height: 12),
+                _TrendCard(
+                  months: monthlyTotals(_bills, DateTime(_year, _month),
+                      _trendMonths),
+                ),
+                const SizedBox(height: 12),
+                _PieCard(
+                  totals: categoryTotals(monthBills, _pieType),
+                  type: _pieType,
+                  onTypeChanged: (int type) {
                     setState(() {
-                      cType = ChartType.line;
-                      lCnt++;
-                      lcType =
-                          lCnt % 2 == 1 ? LineChartType.pdf : LineChartType.cdf;
+                      _pieType = type;
                     });
-                    if (kDebugMode) {
-                      print(lCnt);
-                    }
                   },
                 ),
-                ElevatedButton(
-                  child: const Icon(Icons.pie_chart),
-                  onPressed: () {
-                    setState(() {
-                      cType = ChartType.pie;
-                      pCnt++;
-                      bType = pCnt % 2 == 1 ? BillType.income : BillType.outlay;
-                    });
-                    if (kDebugMode) {
-                      print(pCnt);
-                    }
-                  },
-                ),
-              ]),
-        ],
-      ),
-
-      /*floatingActionButton: FloatingActionButton(
-        child: const Icon(Icons.query_stats),
-        onPressed: () {
-          setState(() {
-            lCnt++;
-            lcType = lCnt % 2 == 1 ? LineChartType.pdf : LineChartType.cdf;
-          });
-          if (kDebugMode) {
-            print(lCnt);
-          }
-        },
-      ),*/
+              ],
+            ),
     );
   }
 }
 
-LineChart getWeeklyLineChart(double pre, List<double> dataIn,
-    List<double> dataOut, LineChartType lcType) {
-  List<Color> gradientColors = [
-    AppColors.contentColorCyan,
-    AppColors.contentColorBlue,
-  ];
+// ------------------------------------------------------------------ 月度汇总
 
-  List<double> plotData = getPeriodSavingData(pre, dataIn, dataOut, lcType);
-  double minDimY =
-      plotData.reduce(min) - figScaleFactor * plotData.reduce(min).abs();
-  double maxDimY =
-      plotData.reduce(max) + figScaleFactor * plotData.reduce(max).abs();
+class _SummaryCard extends StatelessWidget {
+  const _SummaryCard({Key? key, required this.totals}) : super(key: key);
 
-  return LineChart(
-    LineChartData(
-      gridData: FlGridData(
-        show: true,
-        drawVerticalLine: true,
-        horizontalInterval: 1,
-        verticalInterval: 1,
-        getDrawingHorizontalLine: (value) {
-          return const FlLine(
-            color: AppColors.mainGridLineColor,
-            strokeWidth: 1,
-          );
-        },
-        getDrawingVerticalLine: (value) {
-          return const FlLine(
-            color: AppColors.mainGridLineColor,
-            strokeWidth: 1,
-          );
-        },
-      ),
-      titlesData: FlTitlesData(
-        show: true,
-        rightTitles: const AxisTitles(
-          sideTitles: SideTitles(showTitles: false),
-        ),
-        topTitles: const AxisTitles(
-          sideTitles: SideTitles(showTitles: false),
-        ),
-        bottomTitles: AxisTitles(
-          sideTitles: SideTitles(
-            showTitles: true,
-            reservedSize: 30,
-            interval: 1,
-            getTitlesWidget: bottomTitleWidgetsWeekly,
-          ),
-        ),
-        leftTitles: AxisTitles(
-          sideTitles: SideTitles(
-            showTitles: true,
-            interval: 1,
-            getTitlesWidget: leftTitleWidgetsWeekly,
-            reservedSize: 42,
-          ),
+  final BillTotals totals;
+
+  @override
+  Widget build(BuildContext context) {
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(16, 12, 16, 14),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: <Widget>[
+            Text('本月', style: Theme.of(context).textTheme.labelMedium),
+            const SizedBox(height: 10),
+            Row(
+              children: <Widget>[
+                Expanded(
+                  child: _Figure(
+                    label: '支出',
+                    cents: totals.outlayCents,
+                    color: typeColors_[BillType.outlay.index],
+                  ),
+                ),
+                Expanded(
+                  child: _Figure(
+                    label: '收入',
+                    cents: totals.incomeCents,
+                    color: typeColors_[BillType.income.index],
+                  ),
+                ),
+                Expanded(
+                  child: _Figure(
+                    label: '结余',
+                    cents: (totals.incomeCents - totals.outlayCents),
+                    color: Theme.of(context).colorScheme.primary,
+                  ),
+                ),
+              ],
+            ),
+          ],
         ),
       ),
-      borderData: FlBorderData(
-        show: true,
-        border: Border.all(color: const Color(0xff37434d)),
-      ),
-      minX: 1,
-      maxX: 7,
-      minY: minDimY, // 0
-      maxY: maxDimY, // 200
-      lineBarsData: [
-        LineChartBarData(
-          spots: getPeriodSavingSpot(pre, dataIn, dataOut, lcType),
-          isCurved: true,
-          gradient: LinearGradient(
-            colors: gradientColors,
-          ),
-          barWidth: 5,
-          isStrokeCapRound: true,
-          dotData: const FlDotData(
-            show: false,
-          ),
-          belowBarData: BarAreaData(
-            show: true,
-            gradient: LinearGradient(
-              colors: gradientColors
-                  .map((color) => color.withOpacity(0.3))
-                  .toList(),
+    );
+  }
+}
+
+class _Figure extends StatelessWidget {
+  const _Figure({
+    Key? key,
+    required this.label,
+    required this.cents,
+    required this.color,
+  }) : super(key: key);
+
+  final String label;
+  final int cents;
+  final Color color;
+
+  @override
+  Widget build(BuildContext context) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: <Widget>[
+        Text(label, style: Theme.of(context).textTheme.bodySmall),
+        const SizedBox(height: 2),
+        FittedBox(
+          fit: BoxFit.scaleDown,
+          alignment: Alignment.centerLeft,
+          child: Text(
+            formatCents(cents),
+            style: TextStyle(
+              fontSize: 18,
+              fontWeight: FontWeight.w600,
+              color: color,
             ),
           ),
         ),
-        // read about it in the LineChartData section
       ],
-    ),
-    duration: const Duration(milliseconds: 150), // Optional
-    curve: Curves.linear, // Optional
-  );
-}
-
-List<FlSpot> getPeriodSavingSpot(double pre, List<double> dataIn,
-    List<double> dataOut, LineChartType lcType) {
-  int n = dataIn.length;
-  List<FlSpot> spotList = [];
-  if (dataOut.length != n) return spotList;
-  if (lcType == LineChartType.pdf) {
-    for (int i = 0; i < n; i++) {
-      spotList.add(FlSpot(i + 1, dataIn[i] - dataOut[i]));
-    }
-  } else if (lcType == LineChartType.cdf) {
-    double sum = pre;
-    for (int i = 0; i < n; i++) {
-      sum += (dataIn[i] - dataOut[i]);
-      spotList.add(FlSpot(i + 1, sum));
-    }
+    );
   }
-  return spotList;
 }
 
-List<double> getPeriodSavingData(double pre, List<double> dataIn,
-    List<double> dataOut, LineChartType lcType) {
-  int n = dataIn.length;
-  List<double> dataList = [];
-  if (dataOut.length != n) return dataList;
-  if (lcType == LineChartType.pdf) {
-    for (int i = 0; i < n; i++) {
-      dataList.add(dataIn[i] - dataOut[i]);
-    }
-  } else if (lcType == LineChartType.cdf) {
-    double sum = pre;
-    for (int i = 0; i < n; i++) {
-      sum += (dataIn[i] - dataOut[i]);
-      dataList.add(sum);
-    }
+// ------------------------------------------------------------------ 趋势图
+
+/// 坐标轴上的短金额：1200 → 1.2k，25000 → 2.5万
+String _shortMoney(double yuan) {
+  final double abs = yuan.abs();
+  if (abs >= 10000) {
+    return '${(yuan / 10000).toStringAsFixed(1)}万';
   }
-  return dataList;
+  if (abs >= 1000) {
+    return '${(yuan / 1000).toStringAsFixed(1)}k';
+  }
+  return yuan.round().toString();
 }
 
-Widget buttonSection = Row(
-  mainAxisAlignment: MainAxisAlignment.spaceEvenly,
-  children: [
-    _buildButtonColumn(primaryColor, Icons.call, 'CALL'),
-    _buildButtonColumn(primaryColor, Icons.near_me, 'ROUTE'),
-    _buildButtonColumn(primaryColor, Icons.share, 'SHARE'),
-  ],
-);
+class _TrendCard extends StatelessWidget {
+  const _TrendCard({Key? key, required this.months}) : super(key: key);
 
-Column _buildButtonColumn(Color color, IconData icon, String label) {
-  return Column(
-    mainAxisSize: MainAxisSize.min,
-    mainAxisAlignment: MainAxisAlignment.center,
-    children: [
-      Icon(icon, color: color),
-      Container(
-        margin: const EdgeInsets.only(top: 8),
-        child: Text(
-          label,
-          style: TextStyle(
-            fontSize: 12,
-            fontWeight: FontWeight.w400,
-            color: color,
-          ),
+  final List<MonthTotals> months;
+
+  @override
+  Widget build(BuildContext context) {
+    double maxY = 0;
+    for (final MonthTotals month in months) {
+      maxY = <double>[
+        maxY,
+        month.outlayCents / 100,
+        month.incomeCents / 100,
+      ].reduce((double a, double b) => a > b ? a : b);
+    }
+    // 全 0 时给个 1，避免 fl_chart 坐标轴退化
+    maxY = maxY <= 0 ? 1 : maxY * 1.2;
+
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(12, 14, 16, 8),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: <Widget>[
+            Row(
+              children: <Widget>[
+                Text('近 $_trendMonths 个月趋势',
+                    style: Theme.of(context).textTheme.titleSmall),
+                const Spacer(),
+                _LegendDot(
+                    color: typeColors_[BillType.outlay.index], label: '支出'),
+                const SizedBox(width: 10),
+                _LegendDot(
+                    color: typeColors_[BillType.income.index], label: '收入'),
+              ],
+            ),
+            const SizedBox(height: 16),
+            SizedBox(
+              height: 200,
+              child: BarChart(
+                BarChartData(
+                  maxY: maxY,
+                  alignment: BarChartAlignment.spaceAround,
+                  barTouchData: BarTouchData(enabled: false),
+                  gridData: FlGridData(
+                    show: true,
+                    drawVerticalLine: false,
+                    horizontalInterval: maxY / 4,
+                    getDrawingHorizontalLine: (double value) => FlLine(
+                      color: Theme.of(context).dividerColor.withOpacity(0.3),
+                      strokeWidth: 1,
+                    ),
+                  ),
+                  borderData: FlBorderData(show: false),
+                  titlesData: FlTitlesData(
+                    topTitles: const AxisTitles(
+                      sideTitles: SideTitles(showTitles: false),
+                    ),
+                    rightTitles: const AxisTitles(
+                      sideTitles: SideTitles(showTitles: false),
+                    ),
+                    leftTitles: AxisTitles(
+                      sideTitles: SideTitles(
+                        showTitles: true,
+                        reservedSize: 46,
+                        getTitlesWidget: (double value, TitleMeta meta) {
+                          if (value <= 0) {
+                            return const SizedBox.shrink();
+                          }
+                          return SideTitleWidget(
+                            axisSide: meta.axisSide,
+                            child: Text(
+                              _shortMoney(value),
+                              style: Theme.of(context).textTheme.labelSmall,
+                            ),
+                          );
+                        },
+                      ),
+                    ),
+                    bottomTitles: AxisTitles(
+                      sideTitles: SideTitles(
+                        showTitles: true,
+                        reservedSize: 26,
+                        getTitlesWidget: (double value, TitleMeta meta) {
+                          final int index = value.toInt();
+                          if (index < 0 || index >= months.length) {
+                            return const SizedBox.shrink();
+                          }
+                          return SideTitleWidget(
+                            axisSide: meta.axisSide,
+                            child: Text(
+                              months[index].label,
+                              style: Theme.of(context).textTheme.labelSmall,
+                            ),
+                          );
+                        },
+                      ),
+                    ),
+                  ),
+                  barGroups: <BarChartGroupData>[
+                    for (int i = 0; i < months.length; i++)
+                      BarChartGroupData(
+                        x: i,
+                        barsSpace: 4,
+                        barRods: <BarChartRodData>[
+                          BarChartRodData(
+                            toY: months[i].outlayCents / 100,
+                            width: 10,
+                            color: typeColors_[BillType.outlay.index],
+                            borderRadius: const BorderRadius.vertical(
+                                top: Radius.circular(3)),
+                          ),
+                          BarChartRodData(
+                            toY: months[i].incomeCents / 100,
+                            width: 10,
+                            color: typeColors_[BillType.income.index],
+                            borderRadius: const BorderRadius.vertical(
+                                top: Radius.circular(3)),
+                          ),
+                        ],
+                      ),
+                  ],
+                ),
+              ),
+            ),
+          ],
         ),
       ),
-    ],
-  );
-}
-
-Widget bottomTitleWidgetsWeekly(double value, TitleMeta meta) {
-  const style = TextStyle(
-    fontWeight: FontWeight.bold,
-    fontSize: 12,
-  );
-  Widget text;
-  switch (value.toInt()) {
-    case 1:
-      text = const Text('一', style: style);
-      break;
-    case 2:
-      text = const Text('二', style: style);
-      break;
-    case 3:
-      text = const Text('三', style: style);
-      break;
-    case 4:
-      text = const Text('四', style: style);
-      break;
-    case 5:
-      text = const Text('五', style: style);
-      break;
-    case 6:
-      text = const Text('六', style: style);
-      break;
-    case 7:
-      text = const Text('日', style: style);
-      break;
-    default:
-      text = const Text('', style: style);
-      break;
+    );
   }
-
-  return SideTitleWidget(
-    axisSide: meta.axisSide,
-    child: text,
-  );
 }
 
-Widget bottomTitleWidgetsYearly(double value, TitleMeta meta) {
-  const style = TextStyle(
-    fontWeight: FontWeight.bold,
-    fontSize: 16,
-  );
-  Widget text;
-  switch (value.toInt()) {
-    case 1:
-      text = const Text('一', style: style);
-      break;
-    case 2:
-      text = const Text('二', style: style);
-      break;
-    case 3:
-      text = const Text('三', style: style);
-      break;
-    case 4:
-      text = const Text('四', style: style);
-      break;
-    case 5:
-      text = const Text('五', style: style);
-      break;
-    case 6:
-      text = const Text('六', style: style);
-      break;
-    case 7:
-      text = const Text('七', style: style);
-      break;
-    case 8:
-      text = const Text('八', style: style);
-      break;
-    case 9:
-      text = const Text('九', style: style);
-      break;
-    case 10:
-      text = const Text('十', style: style);
-      break;
-    case 11:
-      text = const Text('十一', style: style);
-      break;
-    case 12:
-      text = const Text('十二', style: style);
-      break;
-    default:
-      text = const Text('', style: style);
-      break;
+class _LegendDot extends StatelessWidget {
+  const _LegendDot({Key? key, required this.color, required this.label})
+      : super(key: key);
+
+  final Color color;
+  final String label;
+
+  @override
+  Widget build(BuildContext context) {
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: <Widget>[
+        Container(
+          width: 8,
+          height: 8,
+          decoration: BoxDecoration(color: color, shape: BoxShape.circle),
+        ),
+        const SizedBox(width: 4),
+        Text(label, style: Theme.of(context).textTheme.labelSmall),
+      ],
+    );
   }
-
-  return SideTitleWidget(
-    axisSide: meta.axisSide,
-    child: text,
-  );
 }
 
-Widget leftTitleWidgetsWeekly(double value, TitleMeta meta) {
-  const style = TextStyle(
-    fontWeight: FontWeight.bold,
-    fontSize: 15,
-  );
-  String text;
-  switch (value.toInt()) {
-    case 1:
-      text = '1';
-      break;
-    case 5:
-      text = '5';
-      break;
-    case 10:
-      text = '10';
-      break;
-    case 15:
-      text = '15';
-      break;
-    case 30:
-      text = '30';
-      break;
-    case 50:
-      text = '50';
-      break;
-    case 100:
-      text = '100';
-      break;
-    case 200:
-      text = '200';
-      break;
-    case 500:
-      text = '500';
-      break;
-    default:
-      return Container();
-  }
+// ------------------------------------------------------------------ 分类占比
 
-  return Text(text, style: style, textAlign: TextAlign.left);
-}
+class _PieCard extends StatelessWidget {
+  const _PieCard({
+    Key? key,
+    required this.totals,
+    required this.type,
+    required this.onTypeChanged,
+  }) : super(key: key);
 
-Widget leftTitleWidgetsYearly(double value, TitleMeta meta) {
-  const style = TextStyle(
-    fontWeight: FontWeight.bold,
-    fontSize: 15,
-  );
-  String text;
-  switch (value.toInt()) {
-    case 1000:
-      text = '1000';
-      break;
-    case 5000:
-      text = '5000';
-      break;
-    case 10000:
-      text = '10000';
-      break;
-    case 50000:
-      text = '50000';
-      break;
-    default:
-      return Container();
-  }
+  final List<CategoryTotal> totals;
+  final int type;
+  final ValueChanged<int> onTypeChanged;
 
-  return Text(text, style: style, textAlign: TextAlign.left);
-}
-
-SfCartesianChart getDefaultLineChartSub(
-    List<_ChartData> chartData, bool isTileView) {
-  return SfCartesianChart(
-    plotAreaBorderWidth: 0,
-    //title: ChartTitle(text: '收支情况统计'),
-    legend: Legend(
-        isVisible: isTileView ? false : true,
-        overflowMode: LegendItemOverflowMode.wrap),
-    primaryXAxis: NumericAxis(
-        edgeLabelPlacement: EdgeLabelPlacement.shift,
-        interval: 5,
-        majorGridLines: const MajorGridLines(width: 0)),
-    primaryYAxis: NumericAxis(
-        labelFormat: '{value}',
-        axisLine: const AxisLine(width: 0),
-        majorTickLines: const MajorTickLines(color: Colors.transparent)),
-    series: getLineSeries(chartData, isTileView),
-    tooltipBehavior: TooltipBehavior(enable: true),
-  );
-}
-
-List<_ChartData> getLineChartSpot(List<double> pre, List<double> dataIn,
-    List<double> dataOut, LineChartType lcType) {
-  int n = dataIn.length;
-  List<_ChartData> spotList = [];
-  if (dataOut.length != n) return spotList;
-  if (lcType == LineChartType.pdf) {
-    for (int i = 0; i < n; i++) {
-      spotList.add(_ChartData(i + 1, dataIn[i], dataOut[i]));
+  /// 超过 [_maxPieSlices] 个分类时，把小的合并成「其他」
+  List<CategoryTotal> get _slices {
+    if (totals.length <= _maxPieSlices) {
+      return totals;
     }
-  } else if (lcType == LineChartType.cdf) {
-    double sum1 = pre[0], sum2 = pre[1];
-    for (int i = 0; i < n; i++) {
-      sum1 += dataIn[i];
-      sum2 += dataOut[i];
-      spotList.add(_ChartData(i + 1, sum1, sum2));
+    final List<CategoryTotal> head =
+        totals.take(_maxPieSlices - 1).toList();
+    int rest = 0;
+    for (final CategoryTotal item in totals.skip(_maxPieSlices - 1)) {
+      rest += item.cents;
     }
+    return <CategoryTotal>[...head, CategoryTotal('其他', rest)];
   }
-  return spotList;
-}
 
-List<LineSeries<_ChartData, num>> getLineSeries(
-    List<_ChartData> chartData, bool isTileView) {
-  /*final List<_ChartData> chartData = <_ChartData>[
-    _ChartData(2005, testDataIn[0], 28),
-    _ChartData(2006, 24, 44),
-    _ChartData(2007, 36, 48),
-    _ChartData(2008, 38, 50),
-    _ChartData(2009, 54, 66),
-    _ChartData(2010, 57, 78),
-    _ChartData(2011, 70, 84),
-    _ChartData(2012, 50, 60),
-    _ChartData(2013, 88, 70),
-    _ChartData(2014, 60, 40),
-    _ChartData(2015, 80, 60),
-    _ChartData(2016, 40, 50),
-    _ChartData(2017, 20, 10),
-    _ChartData(2018, 90, 100),
-    _ChartData(2019, 30, 50),
-  ];*/
-  return <LineSeries<_ChartData, num>>[
-    LineSeries<_ChartData, num>(
-        animationDuration: 2500,
-        enableTooltip: true,
-        dataSource: chartData,
-        xValueMapper: (_ChartData sales, _) => sales.x,
-        yValueMapper: (_ChartData sales, _) => sales.y,
-        width: 2,
-        name: '收入',
-        markerSettings: const MarkerSettings(isVisible: true)),
-    LineSeries<_ChartData, num>(
-        animationDuration: 2500,
-        enableTooltip: true,
-        dataSource: chartData,
-        width: 2,
-        name: '支出',
-        xValueMapper: (_ChartData sales, _) => sales.x,
-        yValueMapper: (_ChartData sales, _) => sales.y2,
-        markerSettings: const MarkerSettings(isVisible: true)),
-  ];
-}
+  @override
+  Widget build(BuildContext context) {
+    final List<CategoryTotal> slices = _slices;
+    final int sum = slices.fold<int>(
+        0, (int acc, CategoryTotal item) => acc + item.cents);
 
-class _ChartData {
-  _ChartData(this.x, this.y, this.y2);
-  final num x;
-  final num y;
-  final num y2;
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(16, 14, 16, 12),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: <Widget>[
+            Row(
+              children: <Widget>[
+                Text('分类占比', style: Theme.of(context).textTheme.titleSmall),
+                const Spacer(),
+                ChoiceChip(
+                  label: const Text('支出'),
+                  selected: type == BillType.outlay.index,
+                  visualDensity: VisualDensity.compact,
+                  onSelected: (_) => onTypeChanged(BillType.outlay.index),
+                ),
+                const SizedBox(width: 6),
+                ChoiceChip(
+                  label: const Text('收入'),
+                  selected: type == BillType.income.index,
+                  visualDensity: VisualDensity.compact,
+                  onSelected: (_) => onTypeChanged(BillType.income.index),
+                ),
+              ],
+            ),
+            const SizedBox(height: 12),
+            if (slices.isEmpty)
+              Padding(
+                padding: const EdgeInsets.symmetric(vertical: 24),
+                child: Center(
+                  child: Text(
+                    type == BillType.outlay.index ? '本月没有支出' : '本月没有收入',
+                    style: Theme.of(context).textTheme.bodySmall,
+                  ),
+                ),
+              )
+            else ...<Widget>[
+              SizedBox(
+                height: 180,
+                child: PieChart(
+                  PieChartData(
+                    sectionsSpace: 2,
+                    centerSpaceRadius: 46,
+                    startDegreeOffset: -90,
+                    sections: <PieChartSectionData>[
+                      for (int i = 0; i < slices.length; i++)
+                        PieChartSectionData(
+                          value: slices[i].cents.toDouble(),
+                          color: _pieColors[i % _pieColors.length],
+                          radius: 38,
+                          showTitle: false,
+                        ),
+                    ],
+                  ),
+                ),
+              ),
+              const SizedBox(height: 12),
+              for (int i = 0; i < slices.length; i++)
+                Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 3),
+                  child: Row(
+                    children: <Widget>[
+                      Container(
+                        width: 10,
+                        height: 10,
+                        decoration: BoxDecoration(
+                          color: _pieColors[i % _pieColors.length],
+                          shape: BoxShape.circle,
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(child: Text(slices[i].name)),
+                      Text(
+                        formatCents(slices[i].cents),
+                        style: const TextStyle(fontWeight: FontWeight.w600),
+                      ),
+                      SizedBox(
+                        width: 56,
+                        child: Text(
+                          '${(slices[i].cents * 100 / sum).toStringAsFixed(1)}%',
+                          textAlign: TextAlign.right,
+                          style: Theme.of(context).textTheme.bodySmall,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
 }

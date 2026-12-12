@@ -8,6 +8,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:money_tracker/database/account.dart';
 import 'package:money_tracker/database/dbprovider.dart';
+import 'package:money_tracker/vars.dart';
 
 class AccountsPage extends StatefulWidget {
   const AccountsPage({Key? key}) : super(key: key);
@@ -57,10 +58,7 @@ class _AccountsPageState extends State<AccountsPage> {
     return total;
   }
 
-  static String _money(int cents) {
-    final String text = (cents.abs() / 100).toStringAsFixed(2);
-    return cents < 0 ? '-$text' : text;
-  }
+  static String _money(int cents) => formatCents(cents);
 
   static IconData _iconFor(int type) {
     switch (type) {
@@ -339,7 +337,6 @@ class _TotalCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final double value = totalCents / 100;
     return Card(
       margin: const EdgeInsets.fromLTRB(12, 12, 12, 4),
       child: Padding(
@@ -350,7 +347,7 @@ class _TotalCard extends StatelessWidget {
             Text('总资产', style: Theme.of(context).textTheme.labelMedium),
             const SizedBox(height: 4),
             Text(
-              '${totalCents < 0 ? '-' : ''}${value.abs().toStringAsFixed(2)}',
+              formatCents(totalCents),
               style: TextStyle(
                 fontSize: 26,
                 fontWeight: FontWeight.w700,

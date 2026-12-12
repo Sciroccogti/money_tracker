@@ -13,6 +13,7 @@ import 'package:url_launcher/url_launcher.dart';
 
 import 'accounts.dart';
 import 'categories.dart';
+import 'data.dart';
 
 class MyDrawer extends StatelessWidget {
   const MyDrawer({Key? key}) : super(key: key);
@@ -83,6 +84,17 @@ class MyDrawer extends StatelessWidget {
               navigator.pop();
               navigator.push(MaterialPageRoute<void>(
                 builder: (_) => const CategoriesPage(),
+              ));
+            },
+          ),
+          ListTile(
+            leading: const Icon(Icons.ios_share),
+            title: const Text('导出数据'),
+            onTap: () {
+              final NavigatorState navigator = Navigator.of(context);
+              navigator.pop();
+              navigator.push(MaterialPageRoute<void>(
+                builder: (_) => const DataPage(),
               ));
             },
           ),

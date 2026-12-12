@@ -200,21 +200,21 @@ class _MonthSummaryCard extends StatelessWidget {
                 Expanded(
                   child: _Figure(
                     label: '支出',
-                    value: totals.outlay,
+                    cents: totals.outlayCents,
                     color: typeColors_[BillType.outlay.index],
                   ),
                 ),
                 Expanded(
                   child: _Figure(
                     label: '收入',
-                    value: totals.income,
+                    cents: totals.incomeCents,
                     color: typeColors_[BillType.income.index],
                   ),
                 ),
                 Expanded(
                   child: _Figure(
                     label: '结余',
-                    value: totals.balance,
+                    cents: totals.balanceCents,
                     color: Theme.of(context).colorScheme.primary,
                   ),
                 ),
@@ -231,12 +231,12 @@ class _Figure extends StatelessWidget {
   const _Figure({
     Key? key,
     required this.label,
-    required this.value,
+    required this.cents,
     required this.color,
   }) : super(key: key);
 
   final String label;
-  final double value;
+  final int cents;
   final Color color;
 
   @override
@@ -250,7 +250,7 @@ class _Figure extends StatelessWidget {
           fit: BoxFit.scaleDown,
           alignment: Alignment.centerLeft,
           child: Text(
-            value.toStringAsFixed(2),
+            formatCents(cents),
             style: TextStyle(
               fontSize: 18,
               fontWeight: FontWeight.w600,

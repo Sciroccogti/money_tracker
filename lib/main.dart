@@ -8,9 +8,7 @@
 
 import 'package:flutter/material.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
-import 'package:money_tracker/database/bill.dart';
 import 'package:money_tracker/database/dbprovider.dart';
-import 'package:money_tracker/pages/drawer.dart';
 import 'package:money_tracker/pages/home.dart';
 import 'package:money_tracker/pages/stats.dart';
 import 'package:money_tracker/pages/submit.dart';
@@ -85,8 +83,6 @@ class MyStatefulWidget extends StatefulWidget {
 
 class _MyStatefulWidgetState extends State<MyStatefulWidget> {
   int _curPageIndex = 0;
-  static const TextStyle optionStyle =
-      TextStyle(fontSize: 30, fontWeight: FontWeight.bold);
 
   final GlobalKey<ScaffoldState> _scaffoldKey = GlobalKey<ScaffoldState>();
 

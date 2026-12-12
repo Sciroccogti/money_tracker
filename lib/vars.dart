@@ -64,12 +64,28 @@ int dbLength = 0;
 double figScaleFactor = 0.1;
 bool kDebugMode = true;
 
-List<double> testDataIn = [15.1, 18.2, 12.4, 19.8, 19.8, 32.6, 33.7];
-List<double> testDataOut = [3.6, 7.2, 0.2, 1.0, 12.4, 5, 4.3];
-
-List<int> monthDays = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
-
 const List<String> chineseWeek = ["", "周一", "周二", "周三", "周四", "周五", "周六", "周日"];
+
+/// 把「分」格式化成带千分位的元：1234567 → "12,345.67"
+///
+/// [signed] 为 true 时正数也带 "+"，用在收支对比的地方。
+String formatCents(int cents, {bool signed = false}) {
+  final bool negative = cents < 0;
+  final int abs = cents.abs();
+  final String intPart = (abs ~/ 100).toString();
+  final String decPart = (abs % 100).toString().padLeft(2, '0');
+
+  final StringBuffer buffer = StringBuffer();
+  for (int i = 0; i < intPart.length; i++) {
+    if (i > 0 && (intPart.length - i) % 3 == 0) {
+      buffer.write(',');
+    }
+    buffer.write(intPart[i]);
+  }
+
+  final String sign = negative ? '-' : (signed ? '+' : '');
+  return '$sign$buffer.$decPart';
+}
 
 enum BillType {
   outlay,
@@ -77,14 +93,4 @@ enum BillType {
   transfer,
   refund,
   deposit,
-}
-
-enum ChartType {
-  line,
-  pie,
-}
-
-enum LineChartType {
-  pdf,
-  cdf,
 }

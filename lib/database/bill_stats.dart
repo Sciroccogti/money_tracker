@@ -46,7 +46,8 @@ class BillTotals {
   double get outlay => outlayCents / 100;
 
   /// 结余 = 收入 - 支出
-  double get balance => (incomeCents - outlayCents) / 100;
+  int get balanceCents => incomeCents - outlayCents;
+  double get balance => balanceCents / 100;
 }
 
 BillTotals sumBills(List<Bill> bills) {
@@ -60,4 +61,70 @@ BillTotals sumBills(List<Bill> bills) {
     }
   }
   return BillTotals(incomeCents: income, outlayCents: outlay);
+}
+
+/// 单月收支合计
+class MonthTotals {
+  MonthTotals(this.year, this.month);
+
+  final int year;
+  final int month;
+  int incomeCents = 0;
+  int outlayCents = 0;
+
+  int get balanceCents => incomeCents - outlayCents;
+  String get label => '$month月';
+}
+
+/// 最近 [months] 个月（含 [now] 所在月）的收支，按时间正序。
+/// 没有任何账单的月份也会补一条 0，保证图上月份连续。
+List<MonthTotals> monthlyTotals(List<Bill> bills, DateTime now, int months) {
+  final List<MonthTotals> result = <MonthTotals>[];
+  final Map<int, MonthTotals> index = <int, MonthTotals>{};
+  for (int i = months - 1; i >= 0; i--) {
+    final DateTime month = DateTime(now.year, now.month - i);
+    final MonthTotals totals = MonthTotals(month.year, month.month);
+    result.add(totals);
+    index[month.year * 100 + month.month] = totals;
+  }
+
+  for (final Bill bill in bills) {
+    final DateTime time = bill.occurredDateTime;
+    final MonthTotals? totals = index[time.year * 100 + time.month];
+    if (totals == null) {
+      continue;
+    }
+    if (bill.type == BillType.outlay.index) {
+      totals.outlayCents += bill.amountCents;
+    } else if (bill.type == BillType.income.index) {
+      totals.incomeCents += bill.amountCents;
+    }
+  }
+  return result;
+}
+
+/// 某个方向（支出/收入）下按分类汇总
+class CategoryTotal {
+  const CategoryTotal(this.name, this.cents);
+
+  final String name;
+  final int cents;
+}
+
+/// 按分类汇总，金额从大到小；没有分类的账单归到「未分类」
+List<CategoryTotal> categoryTotals(List<Bill> bills, int type) {
+  final Map<String, int> sums = <String, int>{};
+  for (final Bill bill in bills) {
+    if (bill.type != type) {
+      continue;
+    }
+    final String name = bill.categoryName.isEmpty ? '未分类' : bill.categoryName;
+    sums[name] = (sums[name] ?? 0) + bill.amountCents;
+  }
+  final List<CategoryTotal> list = sums.entries
+      .map((MapEntry<String, int> entry) =>
+          CategoryTotal(entry.key, entry.value))
+      .toList()
+    ..sort((CategoryTotal a, CategoryTotal b) => b.cents.compareTo(a.cents));
+  return list;
 }
