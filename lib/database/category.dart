@@ -1,44 +1,51 @@
 /*
  * @file category.dart
  * @author Sciroccogti (scirocco_gti@yeah.net)
- * @brief 
+ * @brief 分类。type 区分支出/收入，记账页据此过滤。
  * @date 2022-08-20 14:50:18
- * @modified: 2022-08-20 14:50:29
+ * @modified: 2026-12-12
  */
 
-import 'package:flutter/foundation.dart';
-
 class Category {
-  int? id; // id: id of one category, autoincrement
-  String category; // category: name of category
-  int? type; // type: same with Bill, if null then show in all types
-  String icon; // icon: String in _categoryIcons_
+  int? id;
+  String name;
+
+  /// 0 = 支出，1 = 收入（对应 BillType.outlay / BillType.income）
+  int type;
+
+  /// 图标名，对应 vars.dart 里的 categoryIcons_
+  String? icon;
+  int sortOrder;
+  int archived;
 
   Category(
-    this.category,
-    this.icon, {
+    this.name, {
     this.id,
-    this.type,
+    this.type = 0,
+    this.icon,
+    this.sortOrder = 0,
+    this.archived = 0,
   });
 
   Map<String, dynamic> toMap() {
-    return {
-      "id": id,
-      "category": category,
+    return <String, dynamic>{
+      if (id != null) "id": id,
+      "name": name,
       "type": type,
       "icon": icon,
+      "sort_order": sortOrder,
+      "archived": archived,
     };
   }
 
   factory Category.fromMap(Map<String, dynamic> map) {
-    Category cate = Category(map["category"], map["icon"]);
-    if (map["id"] != null) {
-      cate.id = map["id"];
-    }
-    if (map["type"] != null) {
-      cate.id = map["type"];
-    }
-
-    return cate;
+    return Category(
+      map["name"] ?? "",
+      id: map["id"],
+      type: map["type"] ?? 0,
+      icon: map["icon"],
+      sortOrder: map["sort_order"] ?? 0,
+      archived: map["archived"] ?? 0,
+    );
   }
 }
