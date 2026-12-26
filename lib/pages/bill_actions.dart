@@ -7,11 +7,22 @@
 import 'package:flutter/material.dart';
 import 'package:money_tracker/database/bill.dart';
 import 'package:money_tracker/database/dbprovider.dart';
+import 'package:money_tracker/vars.dart';
 
 /// 提示条里用的名字：优先备注，没有备注就用分类名。
 String billLabel(Bill bill) {
   final String note = bill.note.trim();
-  return note.isEmpty ? bill.categoryName : note;
+  if (note.isNotEmpty) {
+    return note;
+  }
+  final String category = bill.categoryName.trim();
+  if (category.isNotEmpty) {
+    return category;
+  }
+  if (bill.type == BillType.transfer.index) {
+    return '${bill.accountName} → ${bill.transferAccountName}';
+  }
+  return '未命名账单';
 }
 
 /// 二次确认后删除一笔账单，并在底部提示条里提供「撤销」。
@@ -33,7 +44,8 @@ Future<bool> deleteBillWithConfirm(BuildContext context, Bill bill) async {
     builder: (BuildContext dialogContext) {
       return AlertDialog(
         title: const Text('删除这笔账单？'),
-        content: Text('「${billLabel(bill)}」删除后，可以在底部提示里点「撤销」找回。'),
+        content: Text('「${billLabel(bill)}」删除后，可以在底部提示里点「撤销」，'
+            '也可以去「回收站」找回。'),
         actions: <Widget>[
           TextButton(
             onPressed: () => Navigator.of(dialogContext).pop(false),

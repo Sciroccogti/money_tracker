@@ -33,6 +33,13 @@ void main() async {
   // 而加载完成后又没有任何通知，界面会一直空着
   await provider.loadMeta();
 
+  // 回收站只保留最近 30 天，启动时顺手清掉过期的；清理失败不影响启动。
+  try {
+    await provider.purgeExpiredDeletedBills();
+  } catch (error) {
+    debugPrint('清理过期回收站账单失败：$error');
+  }
+
   runApp(ChangeNotifierProvider(
     create: (context) => DBProvider(),
     child: const MyApp(),
@@ -58,18 +65,18 @@ class MyApp extends StatelessWidget {
         brightness: Brightness.dark
       ),
       themeMode: ThemeMode.system,
-      home: MyStatefulWidget(),
-      localizationsDelegates: [
+      home: const MyStatefulWidget(),
+      localizationsDelegates: const [
         GlobalMaterialLocalizations.delegate,
         GlobalWidgetsLocalizations.delegate,
         GlobalCupertinoLocalizations.delegate,
         MonthYearPickerLocalizations.delegate,
       ],
-      supportedLocales: [
+      supportedLocales: const [
         Locale('zh', 'CN'),
         Locale('en', 'US'),
       ],
-      locale: Locale('zh', 'CN'),
+      locale: const Locale('zh', 'CN'),
     );
   }
 }
@@ -84,30 +91,19 @@ class MyStatefulWidget extends StatefulWidget {
 class _MyStatefulWidgetState extends State<MyStatefulWidget> {
   int _curPageIndex = 0;
 
-  final GlobalKey<ScaffoldState> _scaffoldKey = GlobalKey<ScaffoldState>();
-
-  void _openDrawer() {
-    _scaffoldKey.currentState!.openDrawer();
-  }
-
-  void _closeDrawer() {
-    Navigator.of(context).pop();
-  }
-
-  List<Widget> bodyList_ = [];
+  final List<Widget> bodyList_ = <Widget>[];
 
   @override
   void initState() {
     bodyList_
       ..add(const HomePage())
-      ..add(StatsPage());
+      ..add(const StatsPage());
       //..add(const SubmitPage());
     super.initState();
   }
 
   @override
   Widget build(BuildContext context) {
-    print("redraw main!");
     return Scaffold(
       body: Center(
         child: bodyList_[_curPageIndex],
@@ -138,7 +134,7 @@ class _MyStatefulWidgetState extends State<MyStatefulWidget> {
           Navigator.of(context).push(MaterialPageRoute(
               fullscreenDialog: true,
               builder: (BuildContext context) {
-                return SubmitPage();
+                return const SubmitPage();
               }));
         },
         tooltip: '记一笔',

@@ -8,6 +8,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:money_tracker/database/account.dart';
 import 'package:money_tracker/database/dbprovider.dart';
+import 'package:money_tracker/money_input.dart';
 import 'package:money_tracker/vars.dart';
 
 class AccountsPage extends StatefulWidget {
@@ -80,7 +81,7 @@ class _AccountsPageState extends State<AccountsPage> {
     final TextEditingController nameController =
         TextEditingController(text: account?.name ?? '');
     final TextEditingController balanceController = TextEditingController(
-      text: ((account?.initialBalanceCents ?? 0) / 100).toStringAsFixed(2),
+      text: centsToAmountText(account?.initialBalanceCents ?? 0),
     );
     int type = account?.type ?? AccountType.cash;
 
@@ -132,9 +133,8 @@ class _AccountsPageState extends State<AccountsPage> {
                         labelText: '期初余额',
                         helperText: '信用卡等负债可以填负数',
                       ),
-                      inputFormatters: <TextInputFormatter>[
-                        FilteringTextInputFormatter.allow(
-                            RegExp(r'^-?\d*\.?\d{0,2}')),
+                      inputFormatters: const <TextInputFormatter>[
+                        SignedAmountTextInputFormatter(),
                       ],
                     ),
                   ],
@@ -165,8 +165,15 @@ class _AccountsPageState extends State<AccountsPage> {
       messenger.showSnackBar(const SnackBar(content: Text('账户名不能为空')));
       return;
     }
-    final int cents =
-        ((double.tryParse(balanceController.text.trim()) ?? 0) * 100).round();
+    final String balanceText = balanceController.text.trim();
+    final int? parsedBalance =
+        balanceText.isEmpty ? 0 : parseSignedAmountCents(balanceText);
+    if (parsedBalance == null) {
+      messenger.showSnackBar(
+          const SnackBar(content: Text('期初余额格式不正确，最多两位小数')));
+      return;
+    }
+    final int cents = parsedBalance;
 
     if (account == null) {
       final bool ok = await _provider.insertAccount(Account(

@@ -12,6 +12,7 @@ import 'package:money_tracker/database/account.dart';
 import 'package:money_tracker/database/bill.dart';
 import 'package:money_tracker/database/category.dart';
 import 'package:money_tracker/database/dbprovider.dart';
+import 'package:money_tracker/money_input.dart';
 import 'package:money_tracker/vars.dart';
 
 import 'bill_actions.dart';
@@ -123,7 +124,7 @@ class _SubmitPageState extends State<SubmitPage>
       _selectedCategoryId = bill.categoryId;
       _selectedAccountId = bill.accountId;
       _transferAccountId = bill.transferAccountId;
-      _amountController.text = bill.amount.toStringAsFixed(2);
+      _amountController.text = centsToAmountText(bill.amountCents);
       _noteController.text = bill.note;
     } else {
       // 新增默认用第一个账户，省一次点击
@@ -292,15 +293,15 @@ class _SubmitPageState extends State<SubmitPage>
   /// 校验并写入（或更新）一笔账单；成功返回 true，由调用方决定是否 pop
   bool _submit() {
     final DBProvider provider = DBProvider.getInstance();
-    final double amount = double.tryParse(_amountController.text.trim()) ?? 0;
-    // 元 → 分，四舍五入到最小货币单位
-    final int amountCents = (amount * 100).round();
+    // 字符串直接换整数「分」，不经过 double：2.675 这类值不会因浮点误差少 1 分。
+    final int? parsedCents = parseAmountCents(_amountController.text);
+    final int amountCents = parsedCents ?? 0;
     final int? categoryId = _selectedCategoryId;
     final int? accountId = _selectedAccountId;
     final int? transferAccountId = _transferAccountId;
     final bool isTransfer = _isTransferTab;
 
-    if (amountCents <= 0 || accountId == null) {
+    if (parsedCents == null || amountCents <= 0 || accountId == null) {
       _toast('请填写正确的金额并选择账户');
       return false;
     }
@@ -438,19 +439,17 @@ class _SubmitPageState extends State<SubmitPage>
                         ),
                         autovalidateMode: AutovalidateMode.onUserInteraction,
                         validator: (String? value) {
-                          final double amount =
-                              double.tryParse((value ?? '').trim()) ?? 0;
-                          if (amount <= 0) {
+                          final int? amount = parseAmountCents(value);
+                          if (amount == null || amount <= 0) {
                             return "请输入正确的金额！";
                           }
                           return null;
                         },
                         keyboardType: const TextInputType.numberWithOptions(
                             decimal: true),
-                        inputFormatters: [
-                          // 只留数字和一个小数点，且最多两位小数（账本最小单位是分）
-                          FilteringTextInputFormatter.allow(
-                              RegExp(r'^\d*\.?\d{0,2}')),
+                        // 只允许合法的金额输入（最多两位小数），不合法就保留旧值
+                        inputFormatters: const <TextInputFormatter>[
+                          AmountTextInputFormatter(),
                         ],
                       ),
                     ),

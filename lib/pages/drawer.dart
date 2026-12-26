@@ -14,6 +14,7 @@ import 'package:url_launcher/url_launcher.dart';
 import 'accounts.dart';
 import 'categories.dart';
 import 'data.dart';
+import 'recycle_bin.dart';
 
 class MyDrawer extends StatelessWidget {
   const MyDrawer({Key? key}) : super(key: key);
@@ -89,12 +90,23 @@ class MyDrawer extends StatelessWidget {
           ),
           ListTile(
             leading: const Icon(Icons.ios_share),
-            title: const Text('导出数据'),
+            title: const Text('导出与恢复'),
             onTap: () {
               final NavigatorState navigator = Navigator.of(context);
               navigator.pop();
               navigator.push(MaterialPageRoute<void>(
                 builder: (_) => const DataPage(),
+              ));
+            },
+          ),
+          ListTile(
+            leading: const Icon(Icons.delete_outline),
+            title: const Text('回收站'),
+            onTap: () {
+              final NavigatorState navigator = Navigator.of(context);
+              navigator.pop();
+              navigator.push(MaterialPageRoute<void>(
+                builder: (_) => const RecycleBinPage(),
               ));
             },
           ),

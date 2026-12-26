@@ -7,18 +7,13 @@
  */
 
 import 'account.dart';
+import 'backup_format.dart';
 import 'bill.dart';
 import 'category.dart';
 import 'package:flutter/material.dart';
 import 'package:money_tracker/vars.dart';
 import 'package:path/path.dart' as p;
 import 'package:sqflite/sqflite.dart';
-
-/// 数据库版本。
-/// v1 → v2：分类区分收支、金额改存「分」、账单存分类 id、加账户维度、加软删除。
-/// v2 → v3：账户加期初余额（转账双账户 + 账户余额功能）。
-/// v3 → v4：分类/账户去重后加唯一约束，防止同名。
-const int kDbVersion = 4;
 
 /// 默认账户。旧库迁移时，历史账单统一落到第一个账户。
 final List<Account> _defaultAccounts_ = <Account>[
@@ -406,6 +401,107 @@ class DBProvider with ChangeNotifier {
       whereArgs: <Object?>[id],
     );
     notifyListeners();
+  }
+
+  // -------------------------------------------------------------- 回收站
+
+  /// 回收站保留天数；启动时清理更早的已删除账单。
+  static const int recycleBinRetentionDays = 30;
+
+  /// 回收站列表：只含已软删除的账单，最近删除的在前。
+  Future<List<Bill>> queryDeletedBills() async {
+    final Database database = await db;
+    final List<Map<String, dynamic>> maps_ = await database.rawQuery(
+        "$_billSelect WHERE b.deleted_at IS NOT NULL "
+        "ORDER BY b.deleted_at DESC, b.id DESC");
+    return maps_.map((Map<String, dynamic> map) => Bill.fromMap(map)).toList();
+  }
+
+  /// 彻底删除回收站里的一条账单（不可恢复），只允许删已软删除的行。
+  Future<int> purgeBill(int id) async {
+    final Database database = await db;
+    final int removed = await database.delete(
+      "Bills",
+      where: "id = ? AND deleted_at IS NOT NULL",
+      whereArgs: <Object?>[id],
+    );
+    if (removed > 0) {
+      notifyListeners();
+    }
+    return removed;
+  }
+
+  /// 清空回收站（不可恢复）。
+  Future<int> purgeAllDeletedBills() async {
+    final Database database = await db;
+    final int removed = await database.delete(
+      "Bills",
+      where: "deleted_at IS NOT NULL",
+    );
+    if (removed > 0) {
+      notifyListeners();
+    }
+    return removed;
+  }
+
+  /// 清理回收站里超过保留期的账单，返回清理条数。
+  Future<int> purgeExpiredDeletedBills({int retentionDays = recycleBinRetentionDays}) async {
+    final int cutoff = DateTime.now().millisecondsSinceEpoch -
+        retentionDays * Duration.millisecondsPerDay;
+    final Database database = await db;
+    return database.delete(
+      "Bills",
+      where: "deleted_at IS NOT NULL AND deleted_at < ?",
+      whereArgs: <Object?>[cutoff],
+    );
+  }
+
+  // -------------------------------------------------------------- 完整备份
+
+  /// 读出完整备份所需的数据：所有账户、所有分类（含归档）、所有账单（含回收站）。
+  ///
+  /// 三张表在同一个事务里读取，避免导出到一半时有写入、拿到不一致的快照。
+  Future<BackupData> loadBackupData() async {
+    final Database database = await db;
+    return database.transaction((Transaction txn) async {
+      final List<Map<String, dynamic>> accountMaps =
+          await txn.query("Accounts", orderBy: "id ASC");
+      final List<Map<String, dynamic>> categoryMaps =
+          await txn.query("Categories", orderBy: "id ASC");
+      final List<Map<String, dynamic>> billMaps =
+          await txn.query("Bills", orderBy: "id ASC");
+      return BackupData(
+        accounts: accountMaps.map((Map<String, dynamic> map) => Account.fromMap(map)).toList(),
+        categories: categoryMaps.map((Map<String, dynamic> map) => Category.fromMap(map)).toList(),
+        bills: billMaps.map((Map<String, dynamic> map) => Bill.fromMap(map)).toList(),
+      );
+    });
+  }
+
+  /// 用一份已校验的备份整体替换当前数据。
+  ///
+  /// 删旧数据 + 写新数据在同一个事务里：任何一步失败都会整体回滚，当前数据不受影响。
+  /// 调用方应先用 [BackupCodec.decode] 校验，这里只负责落库。
+  Future<void> replaceAllData(BackupData data) async {
+    final Database database = await db;
+    await database.transaction((Transaction txn) async {
+      await txn.delete("Bills");
+      await txn.delete("Categories");
+      await txn.delete("Accounts");
+      // 让 AUTOINCREMENT 从导入数据的最大 id 之后继续，而不是沿用旧库更大的序列号
+      await txn.delete("sqlite_sequence");
+
+      for (final Account account in data.accounts) {
+        await txn.insert("Accounts", account.toMap());
+      }
+      for (final Category category in data.categories) {
+        await txn.insert("Categories", category.toMap());
+      }
+      for (final Bill bill in data.bills) {
+        await txn.insert("Bills", bill.toMap());
+      }
+    });
+    await loadMeta();
   }
 
   /// 加载分类和账户（启动时调用一次，分类变更后再调）
