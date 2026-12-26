@@ -1,6 +1,6 @@
 # money_tracker
 
-本地优先的记账应用（Flutter + sqflite），数据只存在设备上。当前版本 **0.5.0**（构建 3）。
+本地优先的记账应用（Flutter + sqflite），数据只存在设备上。当前版本 **0.5.1**（构建 4）。
 
 ## 功能
 
@@ -28,6 +28,16 @@
 - **统计下钻**：点趋势图柱子切换到该月；点饼图扇区或分类图例进入
   「某月 · 某分类」的账单列表；汇总卡显示「较上月」涨跌幅与日均支出
 - **防重复提交**：记账保存期间禁用确认按钮；切换收支 Tab 会自动清掉不属于该类型的已选分类
+
+### v0.5.1 修复
+
+- **记账页键盘遮挡**：`SubmitPage` 原来把「分类区 + 底部输入区」一起放进一个
+  `NeverScrollableScrollPhysics` 的 `GridView`。键盘弹出后 Scaffold 会压缩 body，
+  GridView 的子项却仍按内容高度排布，金额 / 备注那一块就被键盘盖住。
+  现改为 `Column`：分类区 `Expanded` 可滚动，底部输入区始终贴在键盘上方；
+  转账面板也包了 `SingleChildScrollView`，小屏 + 键盘时不溢出
+- 新增 `test/submit_keyboard_test.dart`：用真实 `viewInsets` 模拟软键盘，
+  断言金额、备注、确认按钮都在键盘上方且可继续输入；小屏下分类可滚动、可切转账
 
 ### v0.5 架构加固
 
@@ -90,6 +100,7 @@ python tool/schema_check.py   # 数据库迁移与查询 SQL 的回归检查
 - `Settings` 持久化 + `ThemeController`；统计聚合按日期键 + 分类 id
 - Widget 冒烟测试：四 Tab 导航、关于页真实版本、主题切换、
   统计分类下钻、左滑删除 + 撤销
+- 记账页键盘回归：金额 / 备注不被键盘遮挡、键盘弹出时可输入、小屏分类区可滚动
 
 CI 配置见 `.github/workflows/ci.yml`（Flutter 3.16.3）。
 

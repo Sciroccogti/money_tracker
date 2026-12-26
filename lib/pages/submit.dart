@@ -222,7 +222,8 @@ class _SubmitPageState extends State<SubmitPage>
   /// 转账 Tab：选转出、转入两个账户
   Widget _buildTransferPanel(BuildContext context) {
     final List<Account> accounts = DBProvider.getInstance().accounts_;
-    return Padding(
+    // 键盘弹出后这块区域会被压得比较矮，做成可滚动避免溢出。
+    return SingleChildScrollView(
       padding: const EdgeInsets.fromLTRB(16, 20, 16, 8),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -446,17 +447,22 @@ class _SubmitPageState extends State<SubmitPage>
             ],
           ),
         ),
-        body: GridView.extent(
-          physics: const NeverScrollableScrollPhysics(),
-          maxCrossAxisExtent: 540,
-          children: [
-            TabBarView(
-              controller: _tabController,
-              children: <Widget>[
-                buildCategoryList(0),
-                buildCategoryList(1),
-                buildCategoryList(2),
-              ],
+        // 用「上面分类可伸缩 + 下面输入区固定」的 Column，而不是把两块
+        // 都塞进一个不可滚动的 GridView。Scaffold 默认会因键盘收缩 body，
+        // GridView 的子项高度却仍按内容算，键盘弹出后金额/备注那一块就被
+        // 挤到视口外、看不见也点不到。Column 里输入区始终贴在键盘上方，
+        // 分类区不够高时自己滚动。
+        body: Column(
+          children: <Widget>[
+            Expanded(
+              child: TabBarView(
+                controller: _tabController,
+                children: <Widget>[
+                  buildCategoryList(0),
+                  buildCategoryList(1),
+                  buildCategoryList(2),
+                ],
+              ),
             ),
             Container(
               color: Theme.of(context).colorScheme.secondaryContainer,
@@ -539,7 +545,7 @@ class _SubmitPageState extends State<SubmitPage>
                   ],
                 ),
               ]),
-            )
+            ),
           ],
         ));
   }

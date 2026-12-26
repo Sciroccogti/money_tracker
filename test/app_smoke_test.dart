@@ -30,8 +30,8 @@ void main() {
 
     appName = 'money_tracker';
     packageName = 'com.sciroccogti.money_tracker';
-    appVersion = '0.5.0';
-    appBuildNumber = '3';
+    appVersion = '0.5.1';
+    appBuildNumber = '4';
   });
 
   tearDownAll(() async {
@@ -77,12 +77,12 @@ void main() {
     // 切到「我的」
     await tester.tap(find.byIcon(Icons.person_outline));
     await tester.pumpAndSettle();
-    expect(find.text('版本 0.5.0 (3) · 数据只保存在这台设备'), findsOneWidget);
+    expect(find.text('版本 0.5.1 (4) · 数据只保存在这台设备'), findsOneWidget);
 
     // 进关于页，版本号来自 globals（真实 PackageInfo）
     await tester.tap(find.text('关于'));
     await tester.pumpAndSettle();
-    expect(find.text('0.5.0 (3)'), findsOneWidget);
+    expect(find.text('0.5.1 (4)'), findsOneWidget);
     expect(find.text('com.sciroccogti.money_tracker'), findsOneWidget);
     await tester.tap(find.byType(BackButton));
     await tester.pumpAndSettle();

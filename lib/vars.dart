@@ -14,7 +14,7 @@ String packageName = "";
 String appVersion = "";
 String appBuildNumber = "";
 
-/// 「关于」里显示的真实安装包版本，例如 `0.5.0 (3)`。
+/// 「关于」里显示的真实安装包版本，例如 `0.5.1 (4)`。
 String get appVersionLabel {
   if (appVersion.isEmpty) {
     return '未知版本';
