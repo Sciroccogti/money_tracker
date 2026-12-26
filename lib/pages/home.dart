@@ -12,10 +12,11 @@ import 'package:money_tracker/database/bill_stats.dart';
 import 'package:money_tracker/database/dbprovider.dart';
 import 'package:money_tracker/vars.dart';
 import 'package:money_tracker/widgets/bill_day_card.dart';
+import 'package:money_tracker/widgets/skeleton.dart';
 import 'package:month_year_picker/month_year_picker.dart';
 
 import 'bill_actions.dart';
-import 'drawer.dart';
+import 'data.dart';
 import 'search.dart';
 import 'submit.dart';
 
@@ -71,6 +72,21 @@ class _HomePageState extends State<HomePage> {
     });
   }
 
+  /// 左滑确认后乐观移除这一行，再真正软删除；失败时重新查询会把数据恢复回来。
+  Future<void> _deleteBySwipe(Bill bill) async {
+    final int? id = bill.id;
+    if (id == null) {
+      return;
+    }
+    setState(() {
+      _bills = _bills?.where((Bill item) => item.id != id).toList();
+    });
+    await deleteBillWithUndo(context, bill);
+    if (mounted) {
+      await _reload();
+    }
+  }
+
   Future<void> _titleOnTap(BuildContext context) async {
     final localeObj = Localizations.localeOf(context);
     final DateTime? selected = await showMonthYearPicker(
@@ -104,9 +120,13 @@ class _HomePageState extends State<HomePage> {
         ),
         actions: [
           IconButton(
-            onPressed: () {},
-            icon: const Icon(Icons.move_to_inbox),
-            tooltip: "导入账单",
+            onPressed: () {
+              Navigator.of(context).push(MaterialPageRoute<void>(
+                builder: (_) => const DataPage(),
+              ));
+            },
+            icon: const Icon(Icons.backup_outlined),
+            tooltip: "导出与恢复",
           ),
           IconButton(
             onPressed: () {
@@ -119,7 +139,6 @@ class _HomePageState extends State<HomePage> {
           ),
         ],
       ),
-      drawer: const MyDrawer(),
       body: _buildBody(context),
     );
   }
@@ -127,7 +146,7 @@ class _HomePageState extends State<HomePage> {
   Widget _buildBody(BuildContext context) {
     final List<Bill>? bills = _bills;
     if (bills == null) {
-      return const Center(child: CircularProgressIndicator());
+      return const _HomeSkeleton();
     }
     if (bills.isEmpty) {
       return _EmptyMonthHint(year: selectedYear, month: selectedMon);
@@ -142,7 +161,13 @@ class _HomePageState extends State<HomePage> {
             count: bills.length,
           ),
         ),
-        Expanded(child: _MonthBillList(bills: bills)),
+        Expanded(
+          child: _MonthBillList(
+            bills: bills,
+            onSwipeConfirm: (Bill bill) => confirmDeleteBill(context, bill),
+            onSwipeDismissed: _deleteBySwipe,
+          ),
+        ),
       ],
     );
   }
@@ -150,9 +175,16 @@ class _HomePageState extends State<HomePage> {
 
 /// 按天分组的账单列表
 class _MonthBillList extends StatelessWidget {
-  const _MonthBillList({Key? key, required this.bills}) : super(key: key);
+  const _MonthBillList({
+    Key? key,
+    required this.bills,
+    required this.onSwipeConfirm,
+    required this.onSwipeDismissed,
+  }) : super(key: key);
 
   final List<Bill> bills;
+  final Future<bool> Function(Bill bill) onSwipeConfirm;
+  final void Function(Bill bill) onSwipeDismissed;
 
   @override
   Widget build(BuildContext context) {
@@ -170,8 +202,15 @@ class _MonthBillList extends StatelessWidget {
             openBillEditor(context, bill);
           },
           onLongPress: (Bill bill) {
-            _showBillActions(context, bill);
+            showBillMenu(context, bill,
+                onEdit: () => openBillEditor(context, bill));
           },
+          onMore: (Bill bill) {
+            showBillMenu(context, bill,
+                onEdit: () => openBillEditor(context, bill));
+          },
+          onSwipeConfirm: onSwipeConfirm,
+          onSwipeDismissed: onSwipeDismissed,
         );
       },
     );
@@ -291,38 +330,64 @@ class _EmptyMonthHint extends StatelessWidget {
   }
 }
 
-/// 长按一条账单 → 编辑 / 删除
-///
-/// 菜单项直接触发动作，避免「await 弹窗结果之后再用 context」的老问题。
-Future<void> _showBillActions(BuildContext context, Bill bill) {
-  return showModalBottomSheet<void>(
-    context: context,
-    builder: (BuildContext sheetContext) {
-      void close() => Navigator.of(sheetContext).pop();
+/// 首屏加载时的骨架占位：结构跟真实页面一致，避免空白/转圈闪烁。
+class _HomeSkeleton extends StatelessWidget {
+  const _HomeSkeleton({Key? key}) : super(key: key);
 
-      return SafeArea(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: <Widget>[
-            ListTile(
-              leading: const Icon(Icons.edit_outlined),
-              title: const Text('编辑'),
-              onTap: () {
-                close();
-                openBillEditor(context, bill);
-              },
+  @override
+  Widget build(BuildContext context) {
+    return ListView(
+      padding: const EdgeInsets.fromLTRB(10, 10, 10, 10),
+      children: <Widget>[
+        Card(
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(16, 14, 16, 16),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: <Widget>[
+                const SkeletonBox(width: 70, height: 12),
+                const SizedBox(height: 14),
+                Row(
+                  children: <Widget>[
+                    for (int i = 0; i < 3; i++) ...<Widget>[
+                      if (i > 0) const SizedBox(width: 24),
+                      const Expanded(child: SkeletonBox(height: 34)),
+                    ],
+                  ],
+                ),
+              ],
             ),
-            ListTile(
-              leading: const Icon(Icons.delete_outline),
-              title: const Text('删除'),
-              onTap: () {
-                close();
-                deleteBillWithConfirm(context, bill);
-              },
-            ),
-          ],
+          ),
         ),
-      );
-    },
-  );
+        const SizedBox(height: 6),
+        for (int card = 0; card < 3; card++) ...<Widget>[
+          Card(
+            child: Padding(
+              padding: const EdgeInsets.all(14),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: <Widget>[
+                  const SkeletonBox(width: 110, height: 12),
+                  const SizedBox(height: 14),
+                  for (int row = 0; row < 3; row++) ...<Widget>[
+                    const Row(
+                      children: <Widget>[
+                        SkeletonBox(width: 28, height: 28, radius: 14),
+                        SizedBox(width: 12),
+                        Expanded(child: SkeletonBox(height: 12)),
+                        SizedBox(width: 40),
+                        SkeletonBox(width: 54, height: 12),
+                      ],
+                    ),
+                    if (row < 2) const SizedBox(height: 16),
+                  ],
+                ],
+              ),
+            ),
+          ),
+          const SizedBox(height: 4),
+        ],
+      ],
+    );
+  }
 }

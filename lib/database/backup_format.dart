@@ -14,7 +14,9 @@ import 'category.dart';
 /// v1 → v2：分类区分收支、金额改存「分」、账单存分类 id、加账户维度、加软删除。
 /// v2 → v3：账户加期初余额（转账双账户 + 账户余额功能）。
 /// v3 → v4：分类/账户去重后加唯一约束，防止同名。
-const int kDbVersion = 4;
+/// v4 → v5：账单加本地日期键 `occurred_day`（回填历史数据）、加 `Settings` 表、
+/// 用部分索引替换旧的整表索引。
+const int kDbVersion = 5;
 
 /// 备份文件格式版本（文件自身的结构，不等同于数据库 schema 版本）。
 /// v1：app / formatVersion / schemaVersion / exportedAt / counts / accounts / categories / bills。
@@ -364,6 +366,15 @@ class BackupCodec {
         note = noteRaw;
       }
 
+      String? occurredDay;
+      final dynamic occurredDayRaw = map['occurred_day'];
+      if (occurredDayRaw != null) {
+        if (occurredDayRaw is! String || !isValidDayKey(occurredDayRaw)) {
+          throw BackupFormatException('$where.occurred_day 应为 YYYY-MM-DD 格式的字符串');
+        }
+        occurredDay = occurredDayRaw;
+      }
+
       final int? refundOf =
           _optionalInt(map, 'refund_of', 'refund_of', '$where.refund_of');
       final int? deletedAt =
@@ -382,6 +393,7 @@ class BackupCodec {
         id: id,
         categoryId: categoryId,
         transferAccountId: transferAccountId,
+        occurredDay: occurredDay,
         refundOf: refundOf,
         deletedAt: deletedAt,
         createdAt: createdAt,

@@ -6,7 +6,7 @@
 
 退出码 0 表示全部通过，非 0 表示有检查失败。
 
-原理：把 lib/database/dbprovider.dart 里的建表 / 迁移 / 聚合 SQL 用正则**原样**抽出来，
+原理：把 lib/database/ 下 dbprovider.dart 与各 Repository 里的建表 / 迁移 / 聚合 SQL 用正则**原样**抽出来，
 在内存 sqlite3 里对固定造好的旧版数据跑一遍，然后断言结果。好处是不需要 Flutter
 环境和设备就能验证迁移不丢数据；坏处是只覆盖 SQL，不覆盖 Dart 侧的调用顺序。
 
@@ -18,10 +18,17 @@ from __future__ import annotations
 import re
 import sqlite3
 import sys
+from datetime import datetime
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 DART = ROOT / "lib" / "database" / "dbprovider.dart"
+SOURCE_FILES = [
+    DART,
+    ROOT / "lib" / "database" / "bill_repository.dart",
+    ROOT / "lib" / "database" / "catalog_repository.dart",
+    ROOT / "lib" / "database" / "settings_repository.dart",
+]
 
 
 # --------------------------------------------------------------------- SQL 抽取
@@ -152,7 +159,7 @@ def check_v1_to_v2(source: str) -> None:
     cat_inserts = [s for s in executes if s.startswith("INSERT INTO Categories")]
     bill_insert = [s for s in executes if s.startswith("INSERT INTO Bills")]
     drops = [s for s in executes if s.startswith("DROP TABLE")]
-    assert len(schema) == 3, f"建表语句数不符：{len(schema)}"
+    assert len(schema) == 4, f"建表语句数不符：{len(schema)}"
     assert len(renames) == 2, f"改名语句数不符：{len(renames)}"
     assert len(cat_inserts) == 2, f"补分类语句数不符：{len(cat_inserts)}"
     assert len(bill_insert) == 1, f"迁移账单语句数不符：{len(bill_insert)}"
@@ -191,6 +198,15 @@ def check_v1_to_v2(source: str) -> None:
         conn.execute(sql)
     conn.commit()
 
+    # v1 直升 v5：_createSchema 里已带 occurred_day 默认空串，最后由 v4->v5 的 UPDATE 回填
+    raw_updates = extract_calls(source, "rawUpdate")
+    assert len(raw_updates) == 1, raw_updates
+    conn.execute(raw_updates[0])
+    days = conn.execute("SELECT occurred_at, occurred_day FROM Bills").fetchall()
+    for ms, day in days:
+        expected = datetime.fromtimestamp(ms / 1000).strftime("%Y-%m-%d")
+        assert day == expected, f"v1 直升 v5 后 occurred_day={day}，期望 {expected}"
+
     rows = conn.execute(
         "SELECT b.id, b.account_id, b.amount_cents, b.occurred_at, b.note,"
         " c.name, b.refund_of, b.deleted_at, b.created_at FROM Bills b"
@@ -220,11 +236,14 @@ def check_v1_to_v2(source: str) -> None:
 
     tables = {r[0] for r in conn.execute(
         "SELECT name FROM sqlite_master WHERE type='table'")}
-    assert tables == {"Bills", "Categories", "Accounts", "sqlite_sequence"}, tables
+    assert tables == {"Bills", "Categories", "Accounts", "Settings", "sqlite_sequence"}, tables
     indexes = {r[0] for r in conn.execute(
         "SELECT name FROM sqlite_master WHERE type='index'")}
-    assert {"idx_bills_occurred_at", "idx_bills_category", "idx_bills_account"} <= indexes
-    print("  v1 -> v2：金额转分、分类映射、自定义分类补建、旧表清理 ✅")
+    assert {"idx_bills_live_day", "idx_bills_live_category_day",
+            "idx_bills_live_account_day", "idx_bills_live_account_type",
+            "idx_bills_deleted_at", "idx_categories_name_type",
+            "idx_accounts_name"} <= indexes, indexes
+    print("  v1 -> v2（最终结构）：金额转分、分类映射、自定义分类补建、旧表清理 ✅")
 
 
 def check_v2_to_v3() -> None:
@@ -304,6 +323,101 @@ def check_v3_to_v4(source: str) -> None:
     print("  v3 -> v4：重复项改指并归档、唯一约束生效 ✅")
 
 
+def check_v4_to_v5(source: str) -> None:
+    """v4 -> v5：加 occurred_day 并回填、换部分索引、建 Settings 表。"""
+    executes = extract_calls(source, "execute")
+    raw_updates = extract_calls(source, "rawUpdate")
+    assert len(raw_updates) == 1, f"v4->v5 回填语句数不符：{raw_updates}"
+    drops = [s for s in executes
+             if s.startswith("DROP INDEX IF EXISTS")]
+    assert len(drops) == 3, f"v4->v5 清理旧索引语句数不符：{drops}"
+    new_indexes = [s for s in executes
+                   if s.startswith("CREATE INDEX IF NOT EXISTS idx_bills_")]
+    assert len(new_indexes) == 5, f"v4->v5 新索引数不符：{new_indexes}"
+    settings = [s for s in executes
+                if s.startswith("CREATE TABLE IF NOT EXISTS Settings")]
+    assert len(settings) == 1, f"Settings 建表语句数不符：{settings}"
+    assert '"occurred_day"' in source, "没有找到 occurred_day 的 _ensureColumn 调用"
+
+    conn = sqlite3.connect(":memory:")
+    for sql in V3_SCHEMA:
+        conn.execute(sql)
+    conn.executemany(
+        "INSERT INTO Accounts (id,name,type,sort_order,archived,initial_balance_cents)"
+        " VALUES (?,?,?,?,0,0)",
+        [(1, "现金", 0, 0), (2, "支付宝", 3, 1)])
+    conn.executemany(
+        "INSERT INTO Categories (id,name,type,icon,sort_order,archived)"
+        " VALUES (?,?,?,?,?,0)",
+        [(1, "餐饮", 0, "餐饮", 0), (2, "工资", 1, "工资条", 0)])
+    # 本地时间的月初/月末/年中/零点，覆盖跨年与 UTC 边界
+    times = [
+        int(datetime(2026, 1, 1, 0, 30).timestamp() * 1000),
+        int(datetime(2025, 12, 31, 23, 30).timestamp() * 1000),
+        int(datetime(2026, 6, 15, 12, 0).timestamp() * 1000),
+        0,
+    ]
+    for i, ms in enumerate(times, start=1):
+        conn.execute(
+            "INSERT INTO Bills (id,account_id,type,amount_cents,occurred_at,"
+            "category_id,note,created_at,updated_at)"
+            " VALUES (?,?,?,?,?,?,?,?,?)",
+            (i, 1, 0, 100 * i, ms, 1, f"旧账单{i}", ms, ms))
+    # v4 里的三个旧索引
+    conn.execute("CREATE INDEX idx_bills_occurred_at ON Bills(occurred_at);")
+    conn.execute(
+        "CREATE INDEX idx_bills_category ON Bills(category_id, occurred_at);")
+    conn.execute("CREATE INDEX idx_bills_account ON Bills(account_id);")
+    conn.commit()
+
+    # _ensureColumn 的等价动作（该 helper 已在 v2 -> v3 检查里覆盖）
+    conn.execute(
+        "ALTER TABLE Bills ADD COLUMN occurred_day TEXT NOT NULL DEFAULT '';")
+    for sql in raw_updates:
+        conn.execute(sql)
+    for sql in drops:
+        conn.execute(sql)
+    for sql in new_indexes:
+        conn.execute(sql)
+    for sql in settings:
+        conn.execute(sql)
+    conn.commit()
+
+    rows = conn.execute(
+        "SELECT id, occurred_at, occurred_day FROM Bills ORDER BY id").fetchall()
+    assert len(rows) == len(times), f"v5 迁移后账单数变了：{len(rows)}"
+    for bill_id, ms, day in rows:
+        expected = datetime.fromtimestamp(ms / 1000).strftime("%Y-%m-%d")
+        assert day == expected, f"账单 {bill_id} occurred_day={day}，期望 {expected}"
+    assert conn.execute("SELECT COUNT(*) FROM Bills").fetchone()[0] == 4
+    assert conn.execute(
+        "SELECT SUM(amount_cents) FROM Bills").fetchone()[0] == 1000
+
+    indexes = dict(conn.execute(
+        "SELECT name, sql FROM sqlite_master WHERE type='index'"
+        " AND name LIKE 'idx_bills_%'").fetchall())
+    old = {"idx_bills_occurred_at", "idx_bills_category", "idx_bills_account"}
+    assert not (old & set(indexes)), f"旧索引没清掉：{old & set(indexes)}"
+    expected_indexes = {
+        "idx_bills_live_day", "idx_bills_live_category_day",
+        "idx_bills_live_account_day", "idx_bills_live_account_type",
+        "idx_bills_deleted_at"}
+    assert expected_indexes <= set(indexes), f"缺少新索引：{expected_indexes - set(indexes)}"
+    for name in expected_indexes:
+        sql = indexes[name].lower()
+        assert "where deleted_at is null" in sql or "where deleted_at is not null" in sql, \
+            f"{name} 不是部分索引：{sql}"
+
+    tables = {r[0] for r in conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='table'")}
+    assert "Settings" in tables, tables
+    conn.execute(
+        "INSERT INTO Settings(key,value) VALUES('theme_mode','dark')")
+    assert conn.execute(
+        "SELECT value FROM Settings WHERE key='theme_mode'").fetchone()[0] == "dark"
+    print("  v4 -> v5：日期键回填、部分索引替换、Settings 表 ✅")
+
+
 def extract_after(source: str, marker: str) -> str:
     """读取 `marker = "..." "..."` 里拼接后的字符串。"""
     sql, _ = _read_concat(source, source.index(marker) + len(marker))
@@ -358,16 +472,18 @@ def check_queries(source: str) -> None:
 
 
 def main() -> int:
-    if not DART.exists():
-        print(f"找不到 {DART}")
-        return 1
-    source = DART.read_text(encoding="utf-8")
+    for path in SOURCE_FILES:
+        if not path.exists():
+            print(f"找不到 {path}")
+            return 1
+    source = "\n".join(path.read_text(encoding="utf-8") for path in SOURCE_FILES)
 
-    print("检查 lib/database/dbprovider.dart 的 SQL")
+    print("检查 lib/database/ 下建表、迁移与聚合 SQL")
     checks = [
         ("v1 -> v2", lambda: check_v1_to_v2(source)),
         ("v2 -> v3", check_v2_to_v3),
         ("v3 -> v4", lambda: check_v3_to_v4(source)),
+        ("v4 -> v5", lambda: check_v4_to_v5(source)),
         ("查询与余额", lambda: check_queries(source)),
     ]
     try:

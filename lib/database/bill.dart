@@ -1,10 +1,25 @@
 /*
  * @file bill.dart
  * @author Sciroccogti (scirocco_gti@yeah.net)
- * @brief 一笔账单。金额以「分」存整数，时间存毫秒时间戳。
+ * @brief 一笔账单。金额以「分」存整数，时间存毫秒时间戳 + 本地日期键。
  * @date 2022-08-10 21:56:29
- * @modified: 2026-12-12
+ * @modified: 2026-12-26
  */
+
+/// 本地日期键：App 写入时记下「当时当地的自然日」，之后跨时区查看也不漂移。
+///
+/// 格式固定为 `YYYY-MM-DD`，可以直接按字符串比较大小。
+String dayKeyFromDateTime(DateTime time) {
+  String two(int value) => value.toString().padLeft(2, '0');
+  return '${time.year}-${two(time.month)}-${two(time.day)}';
+}
+
+/// 毫秒时间戳 → 设备本地时区的日期键。
+String dayKeyFromMillis(int millis) =>
+    dayKeyFromDateTime(DateTime.fromMillisecondsSinceEpoch(millis));
+
+bool isValidDayKey(String value) =>
+    RegExp(r'^\d{4}-\d{2}-\d{2}$').hasMatch(value);
 
 class Bill {
   int? id;
@@ -23,6 +38,12 @@ class Bill {
 
   /// 发生时间，毫秒时间戳
   int occurredAt;
+
+  /// 发生日期（本地自然日，`YYYY-MM-DD`）。
+  ///
+  /// 按天分组、按月查询都看这个键；毫秒时间戳只负责排序与显示时分。
+  /// 老数据没有这一列时由 [dayKeyFromMillis] 兜底计算。
+  String occurredDay;
 
   /// 分类 id，对应 Categories.id
   int? categoryId;
@@ -58,17 +79,35 @@ class Bill {
     this.deletedAt,
     this.createdAt = 0,
     this.updatedAt = 0,
+    String? occurredDay,
     this.categoryName = "",
     this.categoryIcon = "",
     this.accountName = "",
     this.transferAccountName = "",
-  });
+  }) : occurredDay = (occurredDay == null || occurredDay.isEmpty)
+            ? dayKeyFromMillis(occurredAt)
+            : occurredDay;
 
   /// 金额（元），仅用于展示
   double get amount => amountCents / 100;
 
   DateTime get occurredDateTime =>
       DateTime.fromMillisecondsSinceEpoch(occurredAt);
+
+  /// `occurredDay` 对应的本地零点；格式异常时回落到时间戳所在的本地自然日。
+  DateTime get occurredDayDateTime {
+    final List<String> parts = occurredDay.split('-');
+    if (parts.length == 3) {
+      final int? year = int.tryParse(parts[0]);
+      final int? month = int.tryParse(parts[1]);
+      final int? day = int.tryParse(parts[2]);
+      if (year != null && month != null && day != null) {
+        return DateTime(year, month, day);
+      }
+    }
+    final DateTime time = occurredDateTime;
+    return DateTime(time.year, time.month, time.day);
+  }
 
   Map<String, dynamic> toMap() {
     return <String, dynamic>{
@@ -78,6 +117,7 @@ class Bill {
       "type": type,
       "amount_cents": amountCents,
       "occurred_at": occurredAt,
+      "occurred_day": occurredDay,
       "category_id": categoryId,
       "note": note,
       "refund_of": refundOf,
@@ -88,13 +128,17 @@ class Bill {
   }
 
   factory Bill.fromMap(Map<String, dynamic> map) {
+    final int occurredAt = map["occurred_at"] ?? 0;
     return Bill(
       map["account_id"] ?? 0,
       map["type"] ?? 0,
       map["amount_cents"] ?? 0,
-      map["occurred_at"] ?? 0,
+      occurredAt,
       map["note"] ?? "",
       id: map["id"],
+      occurredDay: map["occurred_day"] is String && (map["occurred_day"] as String).isNotEmpty
+          ? map["occurred_day"] as String
+          : null,
       categoryId: map["category_id"],
       transferAccountId: map["transfer_account_id"],
       refundOf: map["refund_of"],

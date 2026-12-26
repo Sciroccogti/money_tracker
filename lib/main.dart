@@ -1,17 +1,20 @@
 /*
  * @file main.dart
  * @author Sciroccogti (scirocco_gti@yeah.net)
- * @brief 
+ * @brief 入口：初始化数据库、读取真实版本与主题设置，再启动四 Tab 界面。
  * @date 2022-08-10 13:24:46
- * @modified: 2022-08-10 21:48:34
+ * @modified: 2026-12-26
  */
 
 import 'package:flutter/material.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:money_tracker/database/dbprovider.dart';
+import 'package:money_tracker/pages/accounts.dart';
 import 'package:money_tracker/pages/home.dart';
+import 'package:money_tracker/pages/more.dart';
 import 'package:money_tracker/pages/stats.dart';
 import 'package:money_tracker/pages/submit.dart';
+import 'package:money_tracker/theme_controller.dart';
 import 'package:money_tracker/vars.dart';
 import 'package:month_year_picker/month_year_picker.dart';
 import 'package:package_info_plus/package_info_plus.dart';
@@ -19,15 +22,19 @@ import 'package:provider/provider.dart';
 
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
-  PackageInfo.fromPlatform().then((PackageInfo packageInfo) {
+
+  // 等真实版本信息拿到再启动，保证「关于」首次打开显示的就是当前安装包版本
+  try {
+    final PackageInfo packageInfo = await PackageInfo.fromPlatform();
     appName = packageInfo.appName;
     packageName = packageInfo.packageName;
     appVersion = packageInfo.version;
-    // String buildNumber = packageInfo.buildNumber;
-  });
+    appBuildNumber = packageInfo.buildNumber;
+  } catch (error) {
+    debugPrint('读取应用版本信息失败：$error');
+  }
 
-
-  DBProvider provider = await DBProvider.getInstanceAndInit(); // TODO: ChangeNotifierProvider 也会实例化
+  final DBProvider provider = await DBProvider.getInstanceAndInit();
 
   // 必须等分类/账户加载完再启动：否则记账页首帧读到的是空分类，
   // 而加载完成后又没有任何通知，界面会一直空着
@@ -40,8 +47,14 @@ void main() async {
     debugPrint('清理过期回收站账单失败：$error');
   }
 
-  runApp(ChangeNotifierProvider(
-    create: (context) => DBProvider(),
+  await ThemeController.instance.load();
+
+  runApp(MultiProvider(
+    providers: <ChangeNotifierProvider<ChangeNotifier>>[
+      ChangeNotifierProvider<DBProvider>.value(value: provider),
+      ChangeNotifierProvider<ThemeController>.value(
+          value: ThemeController.instance),
+    ],
     child: const MyApp(),
   ));
 }
@@ -49,34 +62,37 @@ void main() async {
 class MyApp extends StatelessWidget {
   const MyApp({Key? key}) : super(key: key);
 
-  static const String _title = 'Flutter Code Sample';
-
   @override
   Widget build(BuildContext context) {
+    final ThemeMode themeMode = context.watch<ThemeController>().mode;
+    final Color seed = primaryColorDark;
+
     return MaterialApp(
-      title: _title,
+      title: '记账本',
       theme: ThemeData(
         useMaterial3: true,
-        colorSchemeSeed: primaryColorDark,
+        colorSchemeSeed: seed,
+        brightness: Brightness.light,
       ),
       darkTheme: ThemeData(
         useMaterial3: true,
-        colorSchemeSeed: primaryColorDark,
-        brightness: Brightness.dark
+        colorSchemeSeed: seed,
+        brightness: Brightness.dark,
       ),
-      themeMode: ThemeMode.system,
+      themeMode: themeMode,
       home: const MyStatefulWidget(),
-      localizationsDelegates: const [
+      localizationsDelegates: const <LocalizationsDelegate<dynamic>>[
         GlobalMaterialLocalizations.delegate,
         GlobalWidgetsLocalizations.delegate,
         GlobalCupertinoLocalizations.delegate,
         MonthYearPickerLocalizations.delegate,
       ],
-      supportedLocales: const [
+      supportedLocales: const <Locale>[
         Locale('zh', 'CN'),
         Locale('en', 'US'),
       ],
       locale: const Locale('zh', 'CN'),
+      debugShowCheckedModeBanner: false,
     );
   }
 }
@@ -91,56 +107,70 @@ class MyStatefulWidget extends StatefulWidget {
 class _MyStatefulWidgetState extends State<MyStatefulWidget> {
   int _curPageIndex = 0;
 
-  final List<Widget> bodyList_ = <Widget>[];
+  static const List<Widget> _pages = <Widget>[
+    HomePage(),
+    StatsPage(),
+    AccountsPage(),
+    MorePage(),
+  ];
 
-  @override
-  void initState() {
-    bodyList_
-      ..add(const HomePage())
-      ..add(const StatsPage());
-      //..add(const SubmitPage());
-    super.initState();
+  void _openAddBill() {
+    Navigator.of(context).push(MaterialPageRoute<void>(
+      fullscreenDialog: true,
+      builder: (BuildContext context) => const SubmitPage(),
+    ));
   }
 
   @override
   Widget build(BuildContext context) {
+    final bool showAddBill = _curPageIndex <= 1;
+
     return Scaffold(
-      body: Center(
-        child: bodyList_[_curPageIndex],
+      // IndexedStack 保留每个 Tab 的滚动位置和已加载数据
+      body: IndexedStack(
+        index: _curPageIndex,
+        children: _pages,
       ),
       bottomNavigationBar: NavigationBar(
+        selectedIndex: _curPageIndex,
         onDestinationSelected: (int index) {
           setState(() {
             _curPageIndex = index;
           });
         },
-        labelBehavior: NavigationDestinationLabelBehavior.alwaysHide,
-        height: 56,
-        selectedIndex: _curPageIndex,
-        destinations: const <Widget>[
+        labelBehavior: NavigationDestinationLabelBehavior.alwaysShow,
+        destinations: const <NavigationDestination>[
           NavigationDestination(
-            icon: Icon(Icons.wallet),
+            icon: Icon(Icons.receipt_long_outlined),
+            selectedIcon: Icon(Icons.receipt_long),
             label: '账单',
           ),
           NavigationDestination(
-            icon: Icon(Icons.insert_chart),
-            // selectedIcon: Icon(Icons.camera_alt_outlined),
+            icon: Icon(Icons.insert_chart_outlined),
+            selectedIcon: Icon(Icons.insert_chart),
             label: '统计',
+          ),
+          NavigationDestination(
+            icon: Icon(Icons.account_balance_wallet_outlined),
+            selectedIcon: Icon(Icons.account_balance_wallet),
+            label: '账户',
+          ),
+          NavigationDestination(
+            icon: Icon(Icons.person_outline),
+            selectedIcon: Icon(Icons.person),
+            label: '我的',
           ),
         ],
       ),
-      floatingActionButton: FloatingActionButton(
-        onPressed: () {
-          Navigator.of(context).push(MaterialPageRoute(
-              fullscreenDialog: true,
-              builder: (BuildContext context) {
-                return const SubmitPage();
-              }));
-        },
-        tooltip: '记一笔',
-        child: const Icon(Icons.add),
-      ),
-      floatingActionButtonLocation: FloatingActionButtonLocation.centerDocked,
+      floatingActionButton: showAddBill
+          ? FloatingActionButton(
+              heroTag: 'add-bill-fab',
+              onPressed: _openAddBill,
+              tooltip: '记一笔',
+              child: const Icon(Icons.add),
+            )
+          : null,
+      floatingActionButtonLocation: FloatingActionButtonLocation.endFloat,
     );
   }
 }

@@ -244,11 +244,18 @@ class _AccountsPageState extends State<AccountsPage> {
     if (id == null) {
       return;
     }
-    await _provider.unarchiveAccount(id);
+    final ScaffoldMessengerState messenger = ScaffoldMessenger.of(context);
+    final bool ok = await _provider.unarchiveAccount(id);
+    if (!ok) {
+      messenger.showSnackBar(
+          const SnackBar(content: Text('已有同名的未归档账户，无法恢复')));
+    }
   }
 
   Widget _buildAccountTile(Account account) {
     final int balance = _balances[account.id] ?? account.initialBalanceCents;
+    final Color? negativeColor =
+        balance < 0 ? Theme.of(context).colorScheme.error : null;
     return ListTile(
       leading: Icon(_iconFor(account.type)),
       title: Text(account.name),
@@ -261,7 +268,7 @@ class _AccountsPageState extends State<AccountsPage> {
             style: TextStyle(
               fontSize: 16,
               fontWeight: FontWeight.w600,
-              color: balance < 0 ? Colors.red : null,
+              color: negativeColor,
             ),
           ),
           PopupMenuButton<String>(
@@ -286,9 +293,10 @@ class _AccountsPageState extends State<AccountsPage> {
 
   Widget _buildArchivedTile(Account account) {
     final int balance = _balances[account.id] ?? account.initialBalanceCents;
+    final Color muted = Theme.of(context).disabledColor;
     return ListTile(
-      leading: Icon(_iconFor(account.type), color: Colors.grey),
-      title: Text(account.name, style: const TextStyle(color: Colors.grey)),
+      leading: Icon(_iconFor(account.type), color: muted),
+      title: Text(account.name, style: TextStyle(color: muted)),
       subtitle: Text('已归档 · 余额 ${_money(balance)}'),
       trailing: TextButton(
         onPressed: () => _unarchiveAccount(account),
@@ -306,6 +314,7 @@ class _AccountsPageState extends State<AccountsPage> {
     return Scaffold(
       appBar: AppBar(title: const Text('账户'), centerTitle: true),
       floatingActionButton: FloatingActionButton(
+        heroTag: 'add-account-fab',
         onPressed: () => _editAccount(),
         tooltip: '新增账户',
         child: const Icon(Icons.add),
@@ -358,7 +367,9 @@ class _TotalCard extends StatelessWidget {
               style: TextStyle(
                 fontSize: 26,
                 fontWeight: FontWeight.w700,
-                color: totalCents < 0 ? Colors.red : null,
+                color: totalCents < 0
+                    ? Theme.of(context).colorScheme.error
+                    : null,
               ),
             ),
           ],

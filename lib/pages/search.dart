@@ -14,6 +14,7 @@ import 'package:money_tracker/database/dbprovider.dart';
 import 'package:money_tracker/vars.dart';
 import 'package:money_tracker/widgets/bill_day_card.dart';
 
+import 'bill_actions.dart';
 import 'submit.dart';
 
 /// 搜索结果上限，防止「全部时间 + 空关键词」把整库拉出来
@@ -144,6 +145,20 @@ class _SearchPageState extends State<SearchPage> {
     });
   }
 
+  Future<void> _deleteBySwipe(Bill bill) async {
+    final int? id = bill.id;
+    if (id == null) {
+      return;
+    }
+    setState(() {
+      _results = _results.where((Bill item) => item.id != id).toList();
+    });
+    await deleteBillWithUndo(context, bill);
+    if (mounted) {
+      await _run();
+    }
+  }
+
   Widget _typeChip(String label, int? value) {
     return Padding(
       padding: const EdgeInsets.only(right: 6),
@@ -229,8 +244,8 @@ class _SearchPageState extends State<SearchPage> {
         mainAxisAlignment: MainAxisAlignment.spaceBetween,
         children: <Widget>[
           Text('共 ${_results.length} 笔', style: style),
-          Text('支 ${totals.outlay.toStringAsFixed(2)}', style: style),
-          Text('收 ${totals.income.toStringAsFixed(2)}', style: style),
+          Text('支 ${formatCents(totals.outlayCents)}', style: style),
+          Text('收 ${formatCents(totals.incomeCents)}', style: style),
         ],
       ),
     );
@@ -256,6 +271,16 @@ class _SearchPageState extends State<SearchPage> {
           onTap: (Bill bill) {
             openBillEditor(context, bill);
           },
+          onLongPress: (Bill bill) {
+            showBillMenu(context, bill,
+                onEdit: () => openBillEditor(context, bill));
+          },
+          onMore: (Bill bill) {
+            showBillMenu(context, bill,
+                onEdit: () => openBillEditor(context, bill));
+          },
+          onSwipeConfirm: (Bill bill) => confirmDeleteBill(context, bill),
+          onSwipeDismissed: _deleteBySwipe,
         );
       },
     );

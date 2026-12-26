@@ -10,6 +10,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:money_tracker/database/account.dart';
 import 'package:money_tracker/database/bill.dart';
+import 'package:money_tracker/database/bill_repository.dart';
 import 'package:money_tracker/database/category.dart';
 import 'package:money_tracker/database/dbprovider.dart';
 import 'package:money_tracker/money_input.dart';
@@ -42,6 +43,9 @@ class _SubmitPageState extends State<SubmitPage>
 
   /// 用来判断 Tab 真的换了，避免 TabController 动画每帧都 setState
   int _lastTabIndex = 0;
+
+  /// 保存中：防止快速点两次确认按钮插入两笔相同的账单
+  bool _saving = false;
 
   // 金额和备注由 controller 持有。之前是每次 build 新建一个临时 Bill 对象、
   // 靠 validator 的副作用往里塞值——只要中间发生一次 rebuild（比如点分类），
@@ -149,7 +153,17 @@ class _SubmitPageState extends State<SubmitPage>
     if (!mounted) {
       return;
     }
-    setState(() {});
+    final int tab = _tabController.index;
+    final Category? selectedCategory = _selectedCategoryId == null
+        ? null
+        : DBProvider.getInstance().catesById_[_selectedCategoryId];
+    setState(() {
+      // 支出/收入切 Tab 后，旧分类可能属于另一套类型；不能带着它提交
+      if (tab != BillType.transfer.index &&
+          (selectedCategory == null || selectedCategory.type != tab)) {
+        _selectedCategoryId = null;
+      }
+    });
   }
 
   /// 当前是否在「转账」Tab
@@ -291,7 +305,7 @@ class _SubmitPageState extends State<SubmitPage>
   }
 
   /// 校验并写入（或更新）一笔账单；成功返回 true，由调用方决定是否 pop
-  bool _submit() {
+  Future<bool> _submit() async {
     final DBProvider provider = DBProvider.getInstance();
     // 字符串直接换整数「分」，不经过 double：2.675 这类值不会因浮点误差少 1 分。
     final int? parsedCents = parseAmountCents(_amountController.text);
@@ -321,27 +335,62 @@ class _SubmitPageState extends State<SubmitPage>
 
     final Bill? editing = widget.bill;
     final DateTime d = _selectedDate.value;
+    final DateTime occurred =
+        DateTime(d.year, d.month, d.day, d.hour, d.minute);
     final Bill bill = Bill(
       accountId,
       _tabController.index,
       amountCents,
       // 归一化到「分」，避免带上打开页面那一刻的秒/毫秒
-      DateTime(d.year, d.month, d.day, d.hour, d.minute)
-          .millisecondsSinceEpoch,
+      occurred.millisecondsSinceEpoch,
       _noteController.text.trim(),
       id: editing?.id,
+      occurredDay: dayKeyFromDateTime(occurred),
       // 转账没有分类，只在账户之间划转
       categoryId: isTransfer ? null : categoryId,
       transferAccountId: isTransfer ? transferAccountId : null,
       refundOf: editing?.refundOf,
     );
 
-    if (bill.id == null) {
-      provider.insertBill(bill);
-    } else {
-      provider.updateBill(bill);
+    try {
+      if (bill.id == null) {
+        await provider.insertBill(bill);
+      } else {
+        await provider.updateBill(bill);
+      }
+    } on LedgerValidationException catch (error) {
+      if (mounted) {
+        _toast(error.message);
+      }
+      return false;
+    } catch (error) {
+      if (mounted) {
+        _toast('保存失败：$error');
+      }
+      return false;
     }
     return true;
+  }
+
+  /// 确认按钮：保存期间禁用按钮，成功后关闭页面，失败则留在表单里改。
+  Future<void> _saveAndClose() async {
+    if (_saving) {
+      return;
+    }
+    setState(() {
+      _saving = true;
+    });
+    final bool ok = await _submit();
+    if (!mounted) {
+      return;
+    }
+    if (ok) {
+      Navigator.of(context).pop();
+      return;
+    }
+    setState(() {
+      _saving = false;
+    });
   }
 
   void _toast(String message) {
@@ -478,12 +527,14 @@ class _SubmitPageState extends State<SubmitPage>
                       ),
                     ),
                     ElevatedButton(
-                      onPressed: () {
-                        if (_submit()) {
-                          Navigator.of(context).pop();
-                        }
-                      },
-                      child: const Icon(Icons.check),
+                      onPressed: _saving ? null : _saveAndClose,
+                      child: _saving
+                          ? const SizedBox(
+                              width: 18,
+                              height: 18,
+                              child: CircularProgressIndicator(strokeWidth: 2),
+                            )
+                          : const Icon(Icons.check),
                     )
                   ],
                 ),

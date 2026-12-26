@@ -85,6 +85,8 @@ void main() {
     expect(deleted.categoryId, 2);
     expect(decoded.bills[0].note, '午饭,带"引号"\n换行');
     expect(decoded.bills[0].amountCents, 1234);
+    expect(decoded.bills[0].occurredDay, dayKeyFromMillis(_t0));
+    expect(map['bills'][0]['occurred_day'], dayKeyFromMillis(_t0));
     expect(decoded.bills[1].transferAccountId, 2);
     expect(decoded.bills[2].updatedAt, _t0 + 5);
     expect(decoded.bills[4].refundOf, 1);
@@ -98,8 +100,12 @@ void main() {
 
   test('兼容 0.1.2 导出的旧格式：没有 formatVersion，账户/分类是 camelCase', () {
     final Map<String, dynamic> map = _map();
+    map['schemaVersion'] = 4;
     map.remove('formatVersion');
     map.remove('exportedAt');
+    for (final dynamic item in map['bills'] as List<dynamic>) {
+      (item as Map<String, dynamic>).remove('occurred_day');
+    }
     for (final dynamic item in map['accounts'] as List<dynamic>) {
       final Map<String, dynamic> account = item as Map<String, dynamic>;
       account['sort_order'] = account.remove('sortOrder');
@@ -118,6 +124,7 @@ void main() {
     expect(decoded.categories[1].icon, '购物');
     expect(decoded.bills.length, 5);
     expect(decoded.bills[3].deletedAt, _t0 + 4000);
+    expect(decoded.bills[0].occurredDay, dayKeyFromMillis(_t0));
   });
 
   test('camelCase 账户/分类字段也能读（新版格式），带 BOM 也能读', () {
@@ -269,6 +276,24 @@ void main() {
     final Map<String, dynamic> map = _map();
     (map['counts'] as Map<String, dynamic>)['bills'] = 99;
     _expectInvalid(map, 'counts.bills');
+  });
+
+  test('occurred_day 必须是 YYYY-MM-DD；缺省时由 occurred_at 推导（旧备份）', () {
+    final Map<String, dynamic> missing = _map();
+    ((missing['bills'] as List<dynamic>)[0] as Map<String, dynamic>)
+        .remove('occurred_day');
+    final BackupData decoded = BackupCodec.decode(jsonEncode(missing));
+    expect(decoded.bills[0].occurredDay, dayKeyFromMillis(_t0));
+
+    final Map<String, dynamic> badFormat = _map();
+    ((badFormat['bills'] as List<dynamic>)[0]
+        as Map<String, dynamic>)['occurred_day'] = '2026/12/01';
+    _expectInvalid(badFormat, 'occurred_day 应为 YYYY-MM-DD');
+
+    final Map<String, dynamic> wrongType = _map();
+    ((wrongType['bills'] as List<dynamic>)[0]
+        as Map<String, dynamic>)['occurred_day'] = 20261201;
+    _expectInvalid(wrongType, 'occurred_day 应为 YYYY-MM-DD');
   });
 
   test('三种空列表的合法备份可以被解析', () {

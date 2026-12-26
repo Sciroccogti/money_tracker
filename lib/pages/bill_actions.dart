@@ -1,6 +1,6 @@
 /*
  * @file bill_actions.dart
- * @brief 账单的删除操作（二次确认 + 撤销），编辑页与账单列表共用。
+ * @brief 账单的删除（二次确认 + 撤销）与操作菜单，编辑页、账单页、搜索页共用。
  * @date 2026-12-12
  */
 
@@ -25,20 +25,10 @@ String billLabel(Bill bill) {
   return '未命名账单';
 }
 
-/// 二次确认后删除一笔账单，并在底部提示条里提供「撤销」。
+/// 删除前的二次确认弹窗；返回 true 表示用户确认删除。
 ///
-/// 返回 true 表示确实删除了。撤销走 [DBProvider.restoreBill]，按原 id 写回，
-/// 因此不依赖软删除字段，现有 v1 表结构不用改。
-Future<bool> deleteBillWithConfirm(BuildContext context, Bill bill) async {
-  final int? id = bill.id;
-  if (id == null) {
-    return false;
-  }
-
-  // 先把 messenger 取出来：await 之后不再碰 BuildContext
-  final ScaffoldMessengerState messenger = ScaffoldMessenger.of(context);
-  final DBProvider provider = DBProvider.getInstance();
-
+/// 只负责确认、不写库：左滑删除用它做 confirmDismiss，确认后再在 onDismissed 里真正删除。
+Future<bool> confirmDeleteBill(BuildContext context, Bill bill) async {
   final bool? confirmed = await showDialog<bool>(
     context: context,
     builder: (BuildContext dialogContext) {
@@ -59,20 +49,82 @@ Future<bool> deleteBillWithConfirm(BuildContext context, Bill bill) async {
       );
     },
   );
+  return confirmed == true;
+}
 
-  if (confirmed != true) {
+/// 真正软删除并显示带「撤销」的提示条。
+///
+/// 失败时只弹提示、不抛出；调用方可以随后重新查询一次来恢复界面。
+Future<void> deleteBillWithUndo(BuildContext context, Bill bill) async {
+  final int? id = bill.id;
+  if (id == null) {
+    return;
+  }
+  final ScaffoldMessengerState messenger = ScaffoldMessenger.of(context);
+  final DBProvider provider = DBProvider.getInstance();
+  try {
+    await provider.deleteBill(id);
+    messenger.showSnackBar(
+      SnackBar(
+        content: Text('已删除：${billLabel(bill)}'),
+        action: SnackBarAction(
+          label: '撤销',
+          onPressed: () => provider.restoreBill(bill),
+        ),
+      ),
+    );
+  } catch (error) {
+    messenger.showSnackBar(SnackBar(content: Text('删除失败：$error')));
+  }
+}
+
+/// 二次确认后删除一笔账单，并在底部提示条里提供「撤销」。返回 true 表示确实删除了。
+Future<bool> deleteBillWithConfirm(BuildContext context, Bill bill) async {
+  if (bill.id == null) {
     return false;
   }
-
-  await provider.deleteBill(id);
-  messenger.showSnackBar(
-    SnackBar(
-      content: Text('已删除：${billLabel(bill)}'),
-      action: SnackBarAction(
-        label: '撤销',
-        onPressed: () => provider.restoreBill(bill),
-      ),
-    ),
-  );
+  final bool confirmed = await confirmDeleteBill(context, bill);
+  if (!confirmed || !context.mounted) {
+    return false;
+  }
+  await deleteBillWithUndo(context, bill);
   return true;
+}
+
+/// 点击「更多」/ 长按账单弹出的底部操作菜单。
+Future<void> showBillMenu(
+  BuildContext context,
+  Bill bill, {
+  required VoidCallback onEdit,
+}) {
+  return showModalBottomSheet<void>(
+    context: context,
+    builder: (BuildContext sheetContext) {
+      void close() => Navigator.of(sheetContext).pop();
+
+      return SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: <Widget>[
+            ListTile(
+              leading: const Icon(Icons.edit_outlined),
+              title: const Text('编辑'),
+              onTap: () {
+                close();
+                onEdit();
+              },
+            ),
+            ListTile(
+              leading: const Icon(Icons.delete_outline),
+              title: const Text('删除'),
+              onTap: () {
+                close();
+                deleteBillWithConfirm(context, bill);
+              },
+            ),
+          ],
+        ),
+      );
+    },
+  );
 }

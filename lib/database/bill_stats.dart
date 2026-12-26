@@ -22,8 +22,7 @@ class BillDayGroup {
 List<BillDayGroup> groupBillsByDay(List<Bill> bills) {
   final Map<DateTime, List<Bill>> grouped = <DateTime, List<Bill>>{};
   for (final Bill bill in bills) {
-    final DateTime time = bill.occurredDateTime;
-    final DateTime day = DateTime(time.year, time.month, time.day);
+    final DateTime day = bill.occurredDayDateTime;
     (grouped[day] ??= <Bill>[]).add(bill);
   }
   final List<DateTime> days = grouped.keys.toList()
@@ -89,7 +88,7 @@ List<MonthTotals> monthlyTotals(List<Bill> bills, DateTime now, int months) {
   }
 
   for (final Bill bill in bills) {
-    final DateTime time = bill.occurredDateTime;
+    final DateTime time = bill.occurredDayDateTime;
     final MonthTotals? totals = index[time.year * 100 + time.month];
     if (totals == null) {
       continue;
@@ -105,25 +104,37 @@ List<MonthTotals> monthlyTotals(List<Bill> bills, DateTime now, int months) {
 
 /// 某个方向（支出/收入）下按分类汇总
 class CategoryTotal {
-  const CategoryTotal(this.name, this.cents);
+  const CategoryTotal(this.name, this.cents, {this.categoryId});
 
   final String name;
   final int cents;
+
+  /// 用于下钻到该分类的账单；「其他」合并项或「未分类」为 null
+  final int? categoryId;
 }
 
 /// 按分类汇总，金额从大到小；没有分类的账单归到「未分类」
 List<CategoryTotal> categoryTotals(List<Bill> bills, int type) {
-  final Map<String, int> sums = <String, int>{};
+  if (type != BillType.outlay.index && type != BillType.income.index) {
+    return const <CategoryTotal>[];
+  }
+  final Map<int, int> sums = <int, int>{};
+  final Map<int, String> names = <int, String>{};
   for (final Bill bill in bills) {
     if (bill.type != type) {
       continue;
     }
-    final String name = bill.categoryName.isEmpty ? '未分类' : bill.categoryName;
-    sums[name] = (sums[name] ?? 0) + bill.amountCents;
+    final int key = bill.categoryId ?? -1;
+    sums[key] = (sums[key] ?? 0) + bill.amountCents;
+    names.putIfAbsent(
+        key, () => bill.categoryName.isEmpty ? '未分类' : bill.categoryName);
   }
   final List<CategoryTotal> list = sums.entries
-      .map((MapEntry<String, int> entry) =>
-          CategoryTotal(entry.key, entry.value))
+      .map((MapEntry<int, int> entry) => CategoryTotal(
+            names[entry.key]!,
+            entry.value,
+            categoryId: entry.key == -1 ? null : entry.key,
+          ))
       .toList()
     ..sort((CategoryTotal a, CategoryTotal b) => b.cents.compareTo(a.cents));
   return list;

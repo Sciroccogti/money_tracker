@@ -12,6 +12,15 @@ import 'package:flutter/material.dart';
 String appName = "";
 String packageName = "";
 String appVersion = "";
+String appBuildNumber = "";
+
+/// 「关于」里显示的真实安装包版本，例如 `0.5.0 (3)`。
+String get appVersionLabel {
+  if (appVersion.isEmpty) {
+    return '未知版本';
+  }
+  return appBuildNumber.isEmpty ? appVersion : '$appVersion ($appBuildNumber)';
+}
 Color primaryColor = Colors.lightBlue.shade900;
 Color secondaryColor = Colors.lightBlue.shade50;
 Color primaryColorDark = Colors.blue.shade200;

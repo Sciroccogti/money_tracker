@@ -274,6 +274,7 @@ class _CategoriesPageState extends State<CategoriesPage> {
     return Scaffold(
       appBar: AppBar(title: const Text('分类管理'), centerTitle: true),
       floatingActionButton: FloatingActionButton(
+        heroTag: 'add-category-fab',
         onPressed: _addCategory,
         tooltip: '新增分类',
         child: const Icon(Icons.add),

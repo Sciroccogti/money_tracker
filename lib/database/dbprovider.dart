@@ -3,17 +3,22 @@
  * @author Sciroccogti (scirocco_gti@yeah.net)
  * @brief ref: https://github.com/mCyp/flutter_hoo
  * @date 2022-08-10 23:42:38
- * @modified: 2026-12-12
+ * @modified: 2026-12-26
+ *
+ * 数据库初始化 / schema 迁移 + 界面状态缓存。
+ * 具体 SQL 在 BillRepository / CatalogRepository / SettingsRepository 里。
  */
 
 import 'account.dart';
 import 'backup_format.dart';
 import 'bill.dart';
+import 'bill_repository.dart';
+import 'catalog_repository.dart';
 import 'category.dart';
 import 'package:flutter/material.dart';
-import 'package:money_tracker/vars.dart';
 import 'package:path/path.dart' as p;
 import 'package:sqflite/sqflite.dart';
+import 'settings_repository.dart';
 
 /// 默认账户。旧库迁移时，历史账单统一落到第一个账户。
 final List<Account> _defaultAccounts_ = <Account>[
@@ -60,7 +65,13 @@ class DBProvider with ChangeNotifier {
     return _singleton;
   }
 
-  // DBProvider
+  /// 仅测试用：用指定路径打开数据库（会正常跑 onCreate / onUpgrade）。
+  /// 生产代码请用 [getInstanceAndInit]。
+  static Future<DBProvider> initForTesting(String path) async {
+    _db = await _singleton._openDatabase(path);
+    return _singleton;
+  }
+
   static late Database _db;
 
   /// 未归档的分类，按 type、sort_order 排好
@@ -79,14 +90,22 @@ class DBProvider with ChangeNotifier {
 
   Future<Database> get db async => _db;
 
+  BillRepository get _billRepo => BillRepository(_db);
+  CatalogRepository get _catalogRepo => CatalogRepository(_db);
+  SettingsRepository get _settingsRepo => SettingsRepository(_db);
+
   Future<Database> _initDB() async {
     final String databasePath = await getDatabasesPath();
     final String path = p.join(databasePath, "money_tracker.db");
+    return _openDatabase(path);
+  }
+
+  Future<Database> _openDatabase(String path) {
     return openDatabase(
       path,
       version: kDbVersion,
       onCreate: (Database db, int version) async {
-        // 新装直接建 v2 结构
+        // 新装直接建最新结构
         await _createSchema(db);
         await _seedDefaults(db);
       },
@@ -100,6 +119,9 @@ class DBProvider with ChangeNotifier {
         }
         if (oldVersion < 4) {
           await _migrateV3ToV4(db);
+        }
+        if (oldVersion < 5) {
+          await _migrateV4ToV5(db);
         }
       },
     );
@@ -129,6 +151,7 @@ class DBProvider with ChangeNotifier {
         "type INTEGER NOT NULL,"
         "amount_cents INTEGER NOT NULL,"
         "occurred_at INTEGER NOT NULL,"
+        "occurred_day TEXT NOT NULL DEFAULT '',"
         "category_id INTEGER,"
         "note TEXT,"
         "refund_of INTEGER,"
@@ -136,17 +159,34 @@ class DBProvider with ChangeNotifier {
         "created_at INTEGER NOT NULL,"
         "updated_at INTEGER NOT NULL"
         ");");
-    await executor
-        .execute("CREATE INDEX idx_bills_occurred_at ON Bills(occurred_at);");
-    await executor.execute(
-        "CREATE INDEX idx_bills_category ON Bills(category_id, occurred_at);");
-    await executor
-        .execute("CREATE INDEX idx_bills_account ON Bills(account_id);");
+    await _createBillIndexes(executor);
     // 同名分类/账户不允许同时存在；用部分唯一索引，这样归档后还能再建一个同名的
     await executor.execute("CREATE UNIQUE INDEX idx_categories_name_type "
         "ON Categories(name, type) WHERE archived = 0;");
     await executor.execute("CREATE UNIQUE INDEX idx_accounts_name "
         "ON Accounts(name) WHERE archived = 0;");
+    await _ensureSettingsTable(executor);
+  }
+
+  /// 账单表的查询索引（v5 起）：都带 deleted_at IS NULL，和真实查询的 WHERE 对齐。
+  Future<void> _createBillIndexes(DatabaseExecutor executor) async {
+    await executor.execute("CREATE INDEX IF NOT EXISTS idx_bills_live_day "
+        "ON Bills(occurred_day) WHERE deleted_at IS NULL;");
+    await executor.execute("CREATE INDEX IF NOT EXISTS idx_bills_live_category_day "
+        "ON Bills(category_id, occurred_day) WHERE deleted_at IS NULL;");
+    await executor.execute("CREATE INDEX IF NOT EXISTS idx_bills_live_account_day "
+        "ON Bills(account_id, occurred_day) WHERE deleted_at IS NULL;");
+    await executor.execute("CREATE INDEX IF NOT EXISTS idx_bills_live_account_type "
+        "ON Bills(account_id, type) WHERE deleted_at IS NULL;");
+    await executor.execute("CREATE INDEX IF NOT EXISTS idx_bills_deleted_at "
+        "ON Bills(deleted_at) WHERE deleted_at IS NOT NULL;");
+  }
+
+  Future<void> _ensureSettingsTable(DatabaseExecutor executor) async {
+    await executor.execute("CREATE TABLE IF NOT EXISTS Settings ("
+        "key TEXT PRIMARY KEY,"
+        "value TEXT NOT NULL"
+        ");");
   }
 
   Future<void> _seedDefaults(DatabaseExecutor executor) async {
@@ -182,7 +222,7 @@ class DBProvider with ChangeNotifier {
         "WHERE b.category IS NOT NULL AND b.category <> '' "
         "AND NOT EXISTS (SELECT 1 FROM Categories c WHERE c.name = b.category);");
 
-    // 4. 迁移账单
+    // 4. 迁移账单（occurred_day 先用默认空串，v4→v5 时统一回填）
     await executor.execute("INSERT INTO Bills ("
         "id, account_id, transfer_account_id, type, amount_cents, occurred_at, "
         "category_id, note, refund_of, deleted_at, created_at, updated_at) "
@@ -275,18 +315,22 @@ class DBProvider with ChangeNotifier {
         "idx_accounts_name ON Accounts(name) WHERE archived = 0;");
   }
 
-  /// 联表带出分类名/图标/账户名，展示层就不用再自己查一遍
-  static const String _billSelect = "SELECT b.*, "
-      "c.name AS category_name, c.icon AS category_icon, "
-      "a.name AS account_name, ta.name AS transfer_account_name "
-      "FROM Bills b "
-      "LEFT JOIN Categories c ON c.id = b.category_id "
-      "LEFT JOIN Accounts a ON a.id = b.account_id "
-      "LEFT JOIN Accounts ta ON ta.id = b.transfer_account_id ";
+  /// v4 → v5：加本地日期键并回填历史账单；用部分索引替换旧索引；建 Settings 表。
+  Future<void> _migrateV4ToV5(DatabaseExecutor executor) async {
+    await _ensureColumn(executor, "Bills", "occurred_day",
+        "TEXT NOT NULL DEFAULT ''");
+    // 历史账单只能按升级时设备的本地时区反推自然日（旧数据没有记录当时时区）
+    await executor.rawUpdate(
+        "UPDATE Bills SET occurred_day = strftime('%Y-%m-%d', occurred_at / 1000, 'unixepoch', 'localtime') WHERE occurred_day = '';");
+    await executor.execute("DROP INDEX IF EXISTS idx_bills_occurred_at;");
+    await executor.execute("DROP INDEX IF EXISTS idx_bills_category;");
+    await executor.execute("DROP INDEX IF EXISTS idx_bills_account;");
+    await _createBillIndexes(executor);
+    await _ensureSettingsTable(executor);
+  }
 
-  /// 统一的账单查询入口：所有条件可选、条件之间是 AND，默认只看未删除的。
-  ///
-  /// 时间区间是左闭右开 [start, endExclusive)。
+  // -------------------------------------------------------------- 账单（委托 BillRepository）
+
   Future<List<Bill>> queryBills({
     String? keyword,
     int? type,
@@ -295,243 +339,94 @@ class DBProvider with ChangeNotifier {
     DateTime? start,
     DateTime? endExclusive,
     int? limit,
-  }) async {
-    final List<String> conditions = <String>["b.deleted_at IS NULL"];
-    final List<Object?> args = <Object?>[];
-
-    if (type != null) {
-      conditions.add("b.type = ?");
-      args.add(type);
-    }
-    if (categoryId != null) {
-      conditions.add("b.category_id = ?");
-      args.add(categoryId);
-    }
-    if (accountId != null) {
-      conditions.add("b.account_id = ?");
-      args.add(accountId);
-    }
-    if (start != null) {
-      conditions.add("b.occurred_at >= ?");
-      args.add(start.millisecondsSinceEpoch);
-    }
-    if (endExclusive != null) {
-      conditions.add("b.occurred_at < ?");
-      args.add(endExclusive.millisecondsSinceEpoch);
-    }
-    final String keywordText = (keyword ?? '').trim();
-    if (keywordText.isNotEmpty) {
-      // instr 是纯子串匹配，不用处理 LIKE 里 % 和 _ 的转义
-      conditions.add("(instr(lower(ifnull(b.note, '')), lower(?)) > 0 "
-          "OR instr(lower(ifnull(c.name, '')), lower(?)) > 0)");
-      args.add(keywordText);
-      args.add(keywordText);
-    }
-
-    String sql = "$_billSelect WHERE ${conditions.join(" AND ")} "
-        "ORDER BY b.occurred_at DESC, b.id DESC";
-    if (limit != null) {
-      sql = "$sql LIMIT ?";
-      args.add(limit);
-    }
-
-    final Database database = await db;
-    final List<Map<String, dynamic>> maps_ = await database.rawQuery(sql, args);
-    final List<Bill> results_ = <Bill>[];
-    for (final Map<String, dynamic> map in maps_) {
-      results_.add(Bill.fromMap(map));
-    }
-    return results_;
-  }
+  }) =>
+      _billRepo.queryBills(
+        keyword: keyword,
+        type: type,
+        categoryId: categoryId,
+        accountId: accountId,
+        start: start,
+        endExclusive: endExclusive,
+        limit: limit,
+      );
 
   Future<void> insertBill(Bill bill) async {
-    final int now = DateTime.now().millisecondsSinceEpoch;
-    final Map<String, dynamic> values = bill.toMap()
-      ..remove("id")
-      ..remove("deleted_at")
-      ..["created_at"] = bill.createdAt > 0 ? bill.createdAt : now
-      ..["updated_at"] = now;
-    final Database database = await db;
-    await database.insert("Bills", values);
+    await _billRepo.insertBill(bill);
     notifyListeners();
   }
 
-  /// 按 id 覆盖更新；created_at 保持不变
   Future<void> updateBill(Bill bill) async {
-    final int? id = bill.id;
-    if (id == null) {
-      return;
-    }
-    final int now = DateTime.now().millisecondsSinceEpoch;
-    final Map<String, dynamic> values = bill.toMap()
-      ..remove("id")
-      ..remove("created_at")
-      ..["updated_at"] = now;
-    final Database database = await db;
-    await database.update("Bills", values,
-        where: "id = ?", whereArgs: <Object?>[id]);
+    await _billRepo.updateBill(bill);
     notifyListeners();
   }
 
-  /// 软删除：只打时间戳，数据还在，可以撤销
+  /// 软删除：只打时间戳，数据还在，可以撤销 / 回收站找回
   Future<void> deleteBill(int id) async {
-    final int now = DateTime.now().millisecondsSinceEpoch;
-    final Database database = await db;
-    await database.update(
-      "Bills",
-      <String, dynamic>{"deleted_at": now, "updated_at": now},
-      where: "id = ?",
-      whereArgs: <Object?>[id],
-    );
+    await _billRepo.deleteBill(id);
     notifyListeners();
   }
 
-  /// 撤销删除
+  /// 撤销删除 / 从回收站恢复
   Future<void> restoreBill(Bill bill) async {
-    final int? id = bill.id;
-    if (id == null) {
-      return;
-    }
-    final int now = DateTime.now().millisecondsSinceEpoch;
-    final Database database = await db;
-    await database.update(
-      "Bills",
-      <String, dynamic>{"deleted_at": null, "updated_at": now},
-      where: "id = ?",
-      whereArgs: <Object?>[id],
-    );
+    await _billRepo.restoreBill(bill);
     notifyListeners();
   }
 
   // -------------------------------------------------------------- 回收站
 
   /// 回收站保留天数；启动时清理更早的已删除账单。
-  static const int recycleBinRetentionDays = 30;
+  static const int recycleBinRetentionDays = kRecycleBinRetentionDays;
 
-  /// 回收站列表：只含已软删除的账单，最近删除的在前。
-  Future<List<Bill>> queryDeletedBills() async {
-    final Database database = await db;
-    final List<Map<String, dynamic>> maps_ = await database.rawQuery(
-        "$_billSelect WHERE b.deleted_at IS NOT NULL "
-        "ORDER BY b.deleted_at DESC, b.id DESC");
-    return maps_.map((Map<String, dynamic> map) => Bill.fromMap(map)).toList();
-  }
+  Future<List<Bill>> queryDeletedBills() => _billRepo.queryDeletedBills();
 
-  /// 彻底删除回收站里的一条账单（不可恢复），只允许删已软删除的行。
   Future<int> purgeBill(int id) async {
-    final Database database = await db;
-    final int removed = await database.delete(
-      "Bills",
-      where: "id = ? AND deleted_at IS NOT NULL",
-      whereArgs: <Object?>[id],
-    );
+    final int removed = await _billRepo.purgeBill(id);
     if (removed > 0) {
       notifyListeners();
     }
     return removed;
   }
 
-  /// 清空回收站（不可恢复）。
   Future<int> purgeAllDeletedBills() async {
-    final Database database = await db;
-    final int removed = await database.delete(
-      "Bills",
-      where: "deleted_at IS NOT NULL",
-    );
+    final int removed = await _billRepo.purgeAllDeletedBills();
     if (removed > 0) {
       notifyListeners();
     }
     return removed;
   }
 
-  /// 清理回收站里超过保留期的账单，返回清理条数。
-  Future<int> purgeExpiredDeletedBills({int retentionDays = recycleBinRetentionDays}) async {
-    final int cutoff = DateTime.now().millisecondsSinceEpoch -
-        retentionDays * Duration.millisecondsPerDay;
-    final Database database = await db;
-    return database.delete(
-      "Bills",
-      where: "deleted_at IS NOT NULL AND deleted_at < ?",
-      whereArgs: <Object?>[cutoff],
-    );
+  Future<int> purgeExpiredDeletedBills(
+      {int retentionDays = recycleBinRetentionDays}) {
+    return _billRepo.purgeExpiredDeletedBills(retentionDays: retentionDays);
   }
 
-  // -------------------------------------------------------------- 完整备份
+  // -------------------------------------------------------------- 备份
 
-  /// 读出完整备份所需的数据：所有账户、所有分类（含归档）、所有账单（含回收站）。
-  ///
-  /// 三张表在同一个事务里读取，避免导出到一半时有写入、拿到不一致的快照。
-  Future<BackupData> loadBackupData() async {
-    final Database database = await db;
-    return database.transaction((Transaction txn) async {
-      final List<Map<String, dynamic>> accountMaps =
-          await txn.query("Accounts", orderBy: "id ASC");
-      final List<Map<String, dynamic>> categoryMaps =
-          await txn.query("Categories", orderBy: "id ASC");
-      final List<Map<String, dynamic>> billMaps =
-          await txn.query("Bills", orderBy: "id ASC");
-      return BackupData(
-        accounts: accountMaps.map((Map<String, dynamic> map) => Account.fromMap(map)).toList(),
-        categories: categoryMaps.map((Map<String, dynamic> map) => Category.fromMap(map)).toList(),
-        bills: billMaps.map((Map<String, dynamic> map) => Bill.fromMap(map)).toList(),
-      );
-    });
-  }
+  Future<BackupData> loadBackupData() => _billRepo.loadBackupData();
 
-  /// 用一份已校验的备份整体替换当前数据。
-  ///
-  /// 删旧数据 + 写新数据在同一个事务里：任何一步失败都会整体回滚，当前数据不受影响。
-  /// 调用方应先用 [BackupCodec.decode] 校验，这里只负责落库。
   Future<void> replaceAllData(BackupData data) async {
-    final Database database = await db;
-    await database.transaction((Transaction txn) async {
-      await txn.delete("Bills");
-      await txn.delete("Categories");
-      await txn.delete("Accounts");
-      // 让 AUTOINCREMENT 从导入数据的最大 id 之后继续，而不是沿用旧库更大的序列号
-      await txn.delete("sqlite_sequence");
-
-      for (final Account account in data.accounts) {
-        await txn.insert("Accounts", account.toMap());
-      }
-      for (final Category category in data.categories) {
-        await txn.insert("Categories", category.toMap());
-      }
-      for (final Bill bill in data.bills) {
-        await txn.insert("Bills", bill.toMap());
-      }
-    });
+    await _billRepo.replaceAllData(data);
     await loadMeta();
   }
 
-  /// 加载分类和账户（启动时调用一次，分类变更后再调）
-  Future<void> loadMeta() async {
-    final Database database = await db;
+  // -------------------------------------------------------------- 账户 / 分类缓存
 
-    final List<Map<String, dynamic>> cateMaps = await database.query(
-      "Categories",
-      where: "archived = 0",
-      orderBy: "type ASC, sort_order ASC, id ASC",
-    );
-    categories_ = <Category>[];
+  /// 加载分类和账户（启动时调用一次，分类/账户变更后再调）
+  Future<void> loadMeta() async {
+    final List<Category> categories = await _catalogRepo.loadActiveCategories();
+    categories_ = categories;
     catesById_ = <int, Category>{};
-    for (final Map<String, dynamic> map in cateMaps) {
-      final Category cate = Category.fromMap(map);
-      categories_.add(cate);
+    for (final Category cate in categories_) {
       final int? id = cate.id;
       if (id != null) {
         catesById_[id] = cate;
       }
     }
 
-    final List<Map<String, dynamic>> accountMaps = await database.query(
-      "Accounts",
-      orderBy: "sort_order ASC, id ASC",
-    );
+    final List<Account> accounts = await _catalogRepo.loadAllAccounts();
     accounts_ = <Account>[];
     archivedAccounts_ = <Account>[];
-    for (final Map<String, dynamic> map in accountMaps) {
-      final Account account = Account.fromMap(map);
+    for (final Account account in accounts) {
       if (account.archived == 0) {
         accounts_.add(account);
       } else {
@@ -551,87 +446,30 @@ class DBProvider with ChangeNotifier {
 
   /// 返回 false 表示同类型下已存在同名分类（被唯一索引挡下）
   Future<bool> insertCategory(Category cate) async {
-    final Database database = await db;
-    try {
-      await database.insert("Categories", cate.toMap()..remove("id"));
-    } on DatabaseException {
-      return false;
+    final bool ok = await _catalogRepo.insertCategory(cate);
+    if (ok) {
+      await loadMeta();
     }
-    await loadMeta();
-    return true;
+    return ok;
   }
 
   /// 返回 false 表示改名后与已有分类重名
   Future<bool> updateCategory(Category cate) async {
-    final int? id = cate.id;
-    if (id == null) {
-      return false;
+    final bool ok = await _catalogRepo.updateCategory(cate);
+    if (ok) {
+      await loadMeta();
     }
-    final Database database = await db;
-    try {
-      await database.update("Categories", cate.toMap()..remove("id"),
-          where: "id = ?", whereArgs: <Object?>[id]);
-    } on DatabaseException {
-      return false;
-    }
-    await loadMeta();
-    return true;
+    return ok;
   }
 
   /// 归档而不是硬删：历史账单通过 category_id 仍能显示原来的分类
   Future<void> archiveCategory(int id) async {
-    final Database database = await db;
-    await database.update(
-      "Categories",
-      <String, dynamic>{"archived": 1},
-      where: "id = ?",
-      whereArgs: <Object?>[id],
-    );
+    await _catalogRepo.archiveCategory(id);
     await loadMeta();
   }
 
-  /// 同类型内上移/下移一位，然后把该类型的 sort_order 重新编号（避免出现并列）
   Future<void> moveCategory(int id, int delta) async {
-    final Database database = await db;
-    final List<Map<String, dynamic>> rows = await database.query(
-      "Categories",
-      where: "archived = 0",
-      orderBy: "type ASC, sort_order ASC, id ASC",
-    );
-    final List<Category> categories =
-        rows.map((Map<String, dynamic> row) => Category.fromMap(row)).toList();
-
-    final int index = categories.indexWhere((Category cate) => cate.id == id);
-    if (index < 0) {
-      return;
-    }
-    final int target = index + delta;
-    if (target < 0 || target >= categories.length) {
-      return;
-    }
-    // 不允许跨收支类型移动
-    if (categories[target].type != categories[index].type) {
-      return;
-    }
-
-    categories.insert(target, categories.removeAt(index));
-
-    // 重排必须在一个事务里：中途失败会留下半套 sort_order，出现并列
-    await database.transaction((Transaction txn) async {
-      final Map<int, int> counters = <int, int>{};
-      for (final Category cate in categories) {
-        final int order = counters[cate.type] ?? 0;
-        counters[cate.type] = order + 1;
-        if (cate.id != null) {
-          await txn.update(
-            "Categories",
-            <String, dynamic>{"sort_order": order},
-            where: "id = ?",
-            whereArgs: <Object?>[cate.id],
-          );
-        }
-      }
-    });
+    await _catalogRepo.moveCategory(id, delta);
     await loadMeta();
   }
 
@@ -639,108 +477,43 @@ class DBProvider with ChangeNotifier {
 
   /// 返回 false 表示已存在同名账户
   Future<bool> insertAccount(Account account) async {
-    final Database database = await db;
-    try {
-      await database.insert("Accounts", account.toMap()..remove("id"));
-    } on DatabaseException {
-      return false;
+    final bool ok = await _catalogRepo.insertAccount(account);
+    if (ok) {
+      await loadMeta();
     }
-    await loadMeta();
-    return true;
+    return ok;
   }
 
   /// 返回 false 表示改名后与已有账户重名
   Future<bool> updateAccount(Account account) async {
-    final int? id = account.id;
-    if (id == null) {
-      return false;
+    final bool ok = await _catalogRepo.updateAccount(account);
+    if (ok) {
+      await loadMeta();
     }
-    final Database database = await db;
-    try {
-      await database.update("Accounts", account.toMap()..remove("id"),
-          where: "id = ?", whereArgs: <Object?>[id]);
-    } on DatabaseException {
-      return false;
-    }
-    await loadMeta();
-    return true;
+    return ok;
   }
 
   /// 归档而不是硬删：历史账单通过 account_id 仍能显示原来的账户
   Future<void> archiveAccount(int id) async {
-    final Database database = await db;
-    await database.update(
-      "Accounts",
-      <String, dynamic>{"archived": 1},
-      where: "id = ?",
-      whereArgs: <Object?>[id],
-    );
+    await _catalogRepo.archiveAccount(id);
     await loadMeta();
   }
 
-  /// 恢复归档账户
-  Future<void> unarchiveAccount(int id) async {
-    final Database database = await db;
-    await database.update(
-      "Accounts",
-      <String, dynamic>{"archived": 0},
-      where: "id = ?",
-      whereArgs: <Object?>[id],
-    );
+  /// 恢复归档账户；返回 false 表示已有同名未归档账户
+  Future<bool> unarchiveAccount(int id) async {
+    final bool ok = await _catalogRepo.unarchiveAccount(id);
     await loadMeta();
+    return ok;
   }
 
-  /// 各账户当前余额（分）。
-  ///
-  /// 余额 = 期初 + 收入 − 支出 + 转入 − 转出，全部现算不落冗余字段。
-  /// 缺转入账户的历史转账（v1 迁移过来的那种）不参与计算，
-  /// 否则钱会凭空从一个账户上少掉。
-  Future<Map<int, int>> accountBalancesCents() async {
-    final Map<int, int> balances = <int, int>{};
-    // 已归档账户也要算：否则归档一个还有余额的账户，总资产会凭空变少
-    for (final Account account in allAccounts_) {
-      final int? id = account.id;
-      if (id != null) {
-        balances[id] = account.initialBalanceCents;
-      }
-    }
+  /// 各账户当前余额（分）。由 BillRepository 现算，不落冗余字段。
+  Future<Map<int, int>> accountBalancesCents() =>
+      _billRepo.accountBalancesCents(allAccounts_);
 
-    final Database database = await db;
+  // -------------------------------------------------------------- 本机设置
 
-    final List<Map<String, dynamic>> flow = await database.rawQuery(
-      "SELECT account_id AS aid, type, SUM(amount_cents) AS total FROM Bills "
-      "WHERE deleted_at IS NULL AND type IN (?, ?) "
-      "GROUP BY account_id, type",
-      <Object?>[BillType.outlay.index, BillType.income.index],
-    );
-    for (final Map<String, dynamic> row in flow) {
-      final int? aid = row["aid"] as int?;
-      if (aid == null) {
-        continue;
-      }
-      final int total = (row["total"] as int?) ?? 0;
-      final bool isIncome = (row["type"] as int) == BillType.income.index;
-      balances[aid] = (balances[aid] ?? 0) + (isIncome ? total : -total);
-    }
+  Future<String?> getSetting(String key) => _settingsRepo.getValue(key);
 
-    final List<Map<String, dynamic>> transfers = await database.rawQuery(
-      "SELECT account_id AS from_id, transfer_account_id AS to_id, "
-      "SUM(amount_cents) AS total FROM Bills "
-      "WHERE deleted_at IS NULL AND type = ? AND transfer_account_id IS NOT NULL "
-      "GROUP BY account_id, transfer_account_id",
-      <Object?>[BillType.transfer.index],
-    );
-    for (final Map<String, dynamic> row in transfers) {
-      final int? fromId = row["from_id"] as int?;
-      final int? toId = row["to_id"] as int?;
-      if (fromId == null || toId == null) {
-        continue;
-      }
-      final int total = (row["total"] as int?) ?? 0;
-      balances[fromId] = (balances[fromId] ?? 0) - total;
-      balances[toId] = (balances[toId] ?? 0) + total;
-    }
-
-    return balances;
-  }
+  Future<void> setSetting(String key, String value) =>
+      _settingsRepo.setValue(key, value);
 }

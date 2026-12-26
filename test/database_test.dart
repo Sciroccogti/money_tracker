@@ -1,12 +1,16 @@
 import 'dart:io';
 
+import 'package:flutter/material.dart' show ThemeMode;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:money_tracker/database/account.dart';
 import 'package:money_tracker/database/backup_format.dart';
 import 'package:money_tracker/database/bill.dart';
+import 'package:money_tracker/database/bill_repository.dart';
 import 'package:money_tracker/database/category.dart';
 import 'package:money_tracker/database/dbprovider.dart';
 import 'package:money_tracker/database/export_service.dart';
+import 'package:money_tracker/theme_controller.dart';
+import 'package:path/path.dart' as p;
 import 'package:sqflite/sqflite.dart' as sqflite;
 import 'package:sqflite_common_ffi/sqflite_ffi.dart'
     show databaseFactoryFfi, sqfliteFfiInit;
@@ -14,6 +18,7 @@ import 'package:sqflite_common_ffi/sqflite_ffi.dart'
 void main() {
   late DBProvider provider;
   late BackupData baseline;
+  late Directory tempDir;
 
   setUpAll(() async {
     sqfliteFfiInit();
@@ -24,11 +29,26 @@ void main() {
     if (await exportDir.exists()) {
       await exportDir.delete(recursive: true);
     }
-    await sqflite.deleteDatabase('$base/money_tracker.db');
 
-    provider = await DBProvider.getInstanceAndInit();
+    tempDir = await Directory.systemTemp.createTemp('money_tracker_db_test_');
+    provider = await DBProvider.initForTesting(
+        p.join(tempDir.path, 'money_tracker.db'));
     await provider.loadMeta();
     baseline = await provider.loadBackupData();
+  });
+
+  tearDownAll(() async {
+    try {
+      final sqflite.Database db = await provider.db;
+      await db.close();
+    } catch (_) {
+      // 忽略关闭失败
+    }
+    try {
+      await tempDir.delete(recursive: true);
+    } catch (_) {
+      // Windows 上偶发文件占用，留给系统临时目录清理
+    }
   });
 
   setUp(() async {
@@ -211,5 +231,176 @@ void main() {
     expect(snapshots.any((BackupFileInfo b) => b.name.contains('120000')), isFalse);
     expect(await File(snapshots.first.path).readAsString(), '{"i":6}');
     expect(await File(snapshots.last.path).readAsString(), '{"i":2}');
+  });
+
+  test('v5 新库：occurred_day 列、部分索引、Settings 表就位', () async {
+    final sqflite.Database db = await provider.db;
+    final List<Map<String, Object?>> columns =
+        await db.rawQuery("PRAGMA table_info(Bills)");
+    expect(columns.any((Map<String, Object?> c) => c['name'] == 'occurred_day'),
+        isTrue);
+
+    final List<Map<String, Object?>> rows = await db.rawQuery(
+        "SELECT name, sql FROM sqlite_master WHERE type = 'index' "
+        "AND name LIKE 'idx_bills_%'");
+    final Set<String> names =
+        rows.map((Map<String, Object?> r) => r['name'] as String).toSet();
+    expect(
+        names,
+        containsAll(<String>[
+          'idx_bills_live_day',
+          'idx_bills_live_category_day',
+          'idx_bills_live_account_day',
+          'idx_bills_live_account_type',
+          'idx_bills_deleted_at',
+        ]));
+    expect(
+        names.intersection(<String>{
+          'idx_bills_occurred_at',
+          'idx_bills_category',
+          'idx_bills_account',
+        }),
+        isEmpty);
+    for (final Map<String, Object?> row in rows) {
+      expect((row['sql'] as String).toLowerCase(), contains('where deleted_at'));
+    }
+  });
+
+  test('queryBills 按 occurred_day 过滤，不再临时换算 occurredAt', () async {
+    final int at = DateTime(2026, 1, 1, 0, 30).millisecondsSinceEpoch;
+    await provider.insertBill(Bill(1, 0, 100, at, '年末账单',
+        categoryId: 1, occurredDay: '2025-12-31'));
+    await provider.insertBill(Bill(1, 0, 200, at + 60000, '年初账单',
+        categoryId: 1, occurredDay: '2026-01-01'));
+
+    final List<Bill> december = await provider.queryBills(
+        start: DateTime(2025, 12, 31), endExclusive: DateTime(2026, 1, 1));
+    expect(december.single.note, '年末账单');
+    final List<Bill> january = await provider.queryBills(
+        start: DateTime(2026, 1, 1), endExclusive: DateTime(2026, 2, 1));
+    expect(january.single.note, '年初账单');
+    expect(january.single.occurredDay, '2026-01-01');
+  });
+
+  test('写入不变量：金额、类型、分类归属、转账双账户、归档账户', () async {
+    final int accountId = provider.accounts_.first.id!;
+    final int otherAccountId = provider.accounts_[1].id!;
+    final int expenseCat = provider.categoriesOfType(0).first.id!;
+    final int incomeCat = provider.categoriesOfType(1).first.id!;
+    final int at = DateTime(2026, 12, 26, 12).millisecondsSinceEpoch;
+
+    Future<void> rejects(Bill bill, String messagePart) async {
+      await expectLater(
+        provider.insertBill(bill),
+        throwsA(isA<LedgerValidationException>().having(
+            (LedgerValidationException e) => e.message,
+            'message',
+            contains(messagePart))),
+      );
+      expect(await provider.queryBills(keyword: bill.note), isEmpty,
+          reason: '校验失败不能写入半条数据');
+    }
+
+    await rejects(
+        Bill(accountId, 0, 0, at, '零金额', categoryId: expenseCat), '金额必须大于 0');
+    await rejects(
+        Bill(accountId, 0, 100, at, '账户不存在', categoryId: expenseCat)
+          ..accountId = 999,
+        '所选账户不存在');
+    await rejects(Bill(accountId, 0, 100, at, '缺少分类'), '请选择分类');
+    await rejects(
+        Bill(accountId, 0, 100, at, '分类不存在', categoryId: 999), '所选分类不存在');
+    await rejects(
+        Bill(accountId, 0, 100, at, '类型不匹配', categoryId: incomeCat),
+        '分类与收支类型不匹配');
+    await rejects(
+        Bill(accountId, 0, 100, at, '支出带转入',
+            categoryId: expenseCat, transferAccountId: otherAccountId),
+        '非转账账单不能设置转入账户');
+    await rejects(
+        Bill(accountId, 2, 100, at, '缺转入账户'), '请选择转入账户');
+    await rejects(
+        Bill(accountId, 2, 100, at, '同账户转账', transferAccountId: accountId),
+        '转出和转入不能是同一个账户');
+    await rejects(
+        Bill(accountId, 2, 100, at, '转账带分类',
+            categoryId: expenseCat, transferAccountId: otherAccountId),
+        '转账不能选择分类');
+    await rejects(
+        Bill(accountId, 3, 100, at, '未知类型', categoryId: expenseCat),
+        '不支持的账单类型');
+    await rejects(
+        Bill(accountId, 0, 100, at, '未选转入', transferAccountId: 999),
+        '非转账账单不能设置转入账户');
+
+    // 归档账户不能再用于新账单（历史账单的账户 id 例外，见 updateBill）
+    await provider.archiveAccount(4);
+    await rejects(
+        Bill(4, 0, 100, at, '归档账户', categoryId: expenseCat),
+        '已归档');
+    await rejects(
+        Bill(accountId, 2, 100, at, '转入已归档',
+            transferAccountId: 4),
+        '转入账户已归档');
+
+    // 合法的转账应当通过校验
+    await provider.insertBill(Bill(accountId, 2, 500, at, '有效转账',
+        transferAccountId: otherAccountId));
+    final Bill saved = (await provider.queryBills(keyword: '有效转账')).single;
+    expect(saved.type, 2);
+    expect(saved.transferAccountId, otherAccountId);
+    expect(saved.categoryId, isNull);
+    expect(saved.occurredDay, isNotEmpty);
+  });
+
+  test('updateBill 保持 createdAt、校验不变量，未知 id 明确报错', () async {
+    final int at = DateTime(2026, 12, 26, 12).millisecondsSinceEpoch;
+    final int incomeCat = provider.categoriesOfType(1).first.id!;
+    await provider.insertBill(Bill(1, 0, 100, at, '原始备注', categoryId: 1));
+    final Bill saved = (await provider.queryBills(keyword: '原始备注')).single;
+    final int created = saved.createdAt;
+    expect(created, greaterThan(0));
+
+    await provider.updateBill(Bill(
+      1,
+      0,
+      250,
+      at,
+      '已修改',
+      id: saved.id,
+      categoryId: 1,
+      occurredDay: '2026-11-30',
+    ));
+    final Bill after = (await provider.queryBills(keyword: '已修改')).single;
+    expect(after.amountCents, 250);
+    expect(after.occurredDay, '2026-11-30');
+    expect(after.createdAt, created, reason: 'updated_at 变、created_at 不能变');
+
+    await expectLater(
+      provider.updateBill(
+          Bill(1, 0, 1, at, '不存在', id: 999999, categoryId: 1)),
+      throwsA(isA<LedgerValidationException>()
+          .having((LedgerValidationException e) => e.message, 'message', contains('不存在'))),
+    );
+    await expectLater(
+      provider.updateBill(
+          Bill(1, 0, 1, at, '类型错', id: saved.id, categoryId: incomeCat)),
+      throwsA(isA<LedgerValidationException>()),
+    );
+  });
+
+  test('Settings 持久化：ThemeController 读写 + 恢复备份不清主题', () async {
+    expect(await provider.getSetting(ThemeController.settingKey), isNull);
+    await provider.setSetting(ThemeController.settingKey, 'dark');
+    await ThemeController.instance.load();
+    expect(ThemeController.instance.mode, ThemeMode.dark);
+
+    await ThemeController.instance.setMode(ThemeMode.light);
+    expect(await provider.getSetting(ThemeController.settingKey), 'light');
+    expect(ThemeController.instance.mode, ThemeMode.light);
+
+    await provider.replaceAllData(baseline);
+    expect(await provider.getSetting(ThemeController.settingKey), 'light');
+    await ThemeController.instance.setMode(ThemeMode.system);
   });
 }

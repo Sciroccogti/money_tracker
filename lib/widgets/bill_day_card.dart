@@ -17,6 +17,9 @@ class BillDayCard extends StatelessWidget {
     required this.bills,
     this.onTap,
     this.onLongPress,
+    this.onMore,
+    this.onSwipeConfirm,
+    this.onSwipeDismissed,
   }) : super(key: key);
 
   /// 卡片对应的那一天（时分秒无意义）
@@ -27,6 +30,15 @@ class BillDayCard extends StatelessWidget {
 
   final void Function(Bill bill)? onTap;
   final void Function(Bill bill)? onLongPress;
+
+  /// 点金额旁边的「⋯」按钮
+  final void Function(Bill bill)? onMore;
+
+  /// 左滑删除：先弹确认框（只确认、不写库）
+  final Future<bool> Function(Bill bill)? onSwipeConfirm;
+
+  /// 左滑确认后真正删除；调用方负责在下一次 build 前把这一行从列表移除
+  final void Function(Bill bill)? onSwipeDismissed;
 
   /// 类型颜色。type 可能是 3/4（退款/存入）等尚未录入的枚举值，
   /// 直接索引 typeColors_ 会越界崩溃，这里回落到第一个颜色。
@@ -90,7 +102,7 @@ class BillDayCard extends StatelessWidget {
           }
           final String subtitle = subtitleParts.join(' · ');
 
-          return ListTile(
+          final Widget tile = ListTile(
             dense: true,
             title: Text(title),
             subtitle: subtitle.isEmpty
@@ -104,13 +116,59 @@ class BillDayCard extends StatelessWidget {
                       Icons.category_outlined),
               color: color,
             ),
-            trailing: Text(
-              "${_prefixOf(bill.type)}${formatCents(bill.amountCents)}",
-              style: TextStyle(color: color),
+            trailing: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: <Widget>[
+                Text(
+                  "${_prefixOf(bill.type)}${formatCents(bill.amountCents)}",
+                  style: TextStyle(color: color),
+                ),
+                if (onMore != null)
+                  IconButton(
+                    icon: const Icon(Icons.more_horiz, size: 20),
+                    tooltip: '更多操作',
+                    visualDensity: VisualDensity.compact,
+                    padding: EdgeInsets.zero,
+                    constraints:
+                        const BoxConstraints(minWidth: 32, minHeight: 32),
+                    onPressed: () => onMore!(bill),
+                  ),
+              ],
             ),
             onTap: onTap == null ? null : () => onTap!(bill),
             onLongPress:
                 onLongPress == null ? null : () => onLongPress!(bill),
+          );
+
+          if (onSwipeConfirm == null || onSwipeDismissed == null) {
+            return tile;
+          }
+          return Dismissible(
+            key: ValueKey<String>('bill-${bill.id}'),
+            direction: DismissDirection.endToStart,
+            confirmDismiss: (DismissDirection direction) =>
+                onSwipeConfirm!(bill),
+            onDismissed: (DismissDirection direction) =>
+                onSwipeDismissed!(bill),
+            background: Container(
+              alignment: Alignment.centerRight,
+              padding: const EdgeInsets.only(right: 20),
+              color: Theme.of(context).colorScheme.errorContainer,
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: <Widget>[
+                  Icon(Icons.delete_outline,
+                      color: Theme.of(context).colorScheme.onErrorContainer),
+                  const SizedBox(width: 4),
+                  Text(
+                    '删除',
+                    style: TextStyle(
+                        color: Theme.of(context).colorScheme.onErrorContainer),
+                  ),
+                ],
+              ),
+            ),
+            child: tile,
           );
         }),
       ]),
